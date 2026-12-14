@@ -54,6 +54,7 @@ fn sample_upload(uri: &str, body: &[u8]) -> (u16, String) {
 /// App-owned `k=` keys:
 ///   hit&p=N&v=0..127          test pad
 ///   pp&p=N&n=tune|decay|tone|level|pan|send&v=0..1
+///   pp&p=N&n=fmode|fcut|fres|dtype|drv|dmix&v — channel strip (mode/type are 0..4)
 ///   eng&p=N&v=0|1             engine select (model|sample)
 ///   bpm / swing / drive
 ///   tr&v=0|1|2                stop | start | continue

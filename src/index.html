@@ -128,6 +128,8 @@
 <div class="panel">
   <h2>PART — <span id="part-name">BD</span> <select id="eng"><option value="0">model</option><option value="1">sample</option></select> <input type="file" id="smp" accept=".wav,.raw,audio/*" style="display:none"><button id="upl">UPLOAD</button></h2>
   <div class="sliders" id="psliders"></div>
+  <h2 style="margin-top:10px">CHANNEL STRIP</h2>
+  <div class="sliders" id="strip"></div>
 </div>
 
 <div class="panel">
@@ -138,7 +140,20 @@
 <script>
 const PARTS = ["BD","SD","LT","MT","HT","CH","OH","CY","RD","CP","RS","CB"];
 const PPARAMS = [["tune","TUNE"],["decay","DECAY"],["tone","TONE"],["level","LEVEL"],["pan","PAN"],["send","SEND"]];
-const FXKINDS = ["off","delay","reverb","dist","chorus"];
+const FXKINDS = ["off","delay","reverb","dist","fuzz","crush","fold","chorus"];
+// Channel strip controls in display order; `opts` → <select> sending the
+// index, otherwise a 0..1 slider. g.strip[p] mirrors [fmode,fcut,fres,
+// dtype,drv,dmix] in PARAM ORDER below for restore.
+const STRIP = [
+  {k:'fmode', label:'FLT', opts:['off','lp','hp','bp','nt']},
+  {k:'fcut',  label:'CUT', def:100},
+  {k:'fres',  label:'RES', def:0},
+  {k:'dtype', label:'DST', opts:['off','tube','fuzz','crush','fold']},
+  {k:'drv',   label:'DRV', def:50},
+  {k:'dmix',  label:'MIX', def:100},
+];
+const STRIP_JSON_IDX = {fmode:0, fcut:1, fres:2, dtype:3, drv:4, dmix:5};
+const stripEls = {};
 let ws = null, lastCmdAt = 0, curPart = 0, grid = null, playing = false;
 
 function connectWs() {
@@ -209,6 +224,20 @@ function selectPart(p) {
   curPart = p;
   document.getElementById('part-name').textContent = PARTS[p];
   document.querySelectorAll('.pname').forEach(n => n.classList.toggle('sel', +n.dataset.p === p));
+  refreshStrip();
+}
+// Mirror → strip controls for the selected part.
+function refreshStrip() {
+  if (!grid || !grid.strip || !grid.strip[curPart]) return;
+  const st = grid.strip[curPart];
+  for (const c of STRIP) {
+    const v = st[STRIP_JSON_IDX[c.k]], el = stripEls[c.k];
+    if (!el) continue;
+    if (c.opts) el.value = Math.round(v);
+    else { el.value = Math.round(v * 100); el.nextElementSibling.textContent = Math.round(v * 100); }
+  }
+  const sEl = document.getElementById('pp-send');
+  if (sEl && grid.send) { sEl.value = Math.round(grid.send[curPart] * 100); sEl.nextElementSibling.textContent = Math.round(grid.send[curPart] * 100); }
 }
 selectPart(0);
 
@@ -224,6 +253,25 @@ for (const [k, label] of PPARAMS) {
   g.querySelector('.val').textContent = el.value;
 }
 document.getElementById('eng').onchange = e => cmd(`k=eng&p=${curPart}&v=${e.target.value}`);
+
+// ---- channel strip ----
+const stripEl = document.getElementById('strip');
+for (const c of STRIP) {
+  const g = document.createElement('div');
+  g.className = 'sg';
+  if (c.opts) {
+    g.innerHTML = `<span class="lbl">${c.label}</span><select>${c.opts.map((o,i)=>`<option value="${i}">${o}</option>`).join('')}</select>`;
+    const sel = g.querySelector('select');
+    sel.onchange = () => cmd(`k=pp&p=${curPart}&n=${c.k}&v=${sel.value}`);
+    stripEls[c.k] = sel;
+  } else {
+    g.innerHTML = `<span class="lbl">${c.label}</span><input type="range" min="0" max="100" value="${c.def}"><span class="val">${c.def}</span>`;
+    const el = g.querySelector('input');
+    el.oninput = () => { g.querySelector('.val').textContent = el.value; cmd(`k=pp&p=${curPart}&n=${c.k}&v=${el.value/100}`); };
+    stripEls[c.k] = el;
+  }
+  stripEl.appendChild(g);
+}
 const smpInput = document.getElementById('smp');
 document.getElementById('upl').onclick = () => smpInput.click();
 smpInput.onchange = async () => {
@@ -276,6 +324,8 @@ function fetchGrid() {
         curPat = g.pat;
         [...pats.children].forEach((c,j)=>c.classList.toggle('lit', j===curPat));
       }
+      refreshStrip();
+      if (g.fx) document.querySelectorAll('#fx select').forEach((s,i)=>{ if (g.fx[i]) s.value = g.fx[i]; });
     }
     for (let p = 0; p < 12; p++)
       for (let s = 0; s < 16; s++) paint(cells[p][s], g.steps[p][s]);

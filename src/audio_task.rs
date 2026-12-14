@@ -173,6 +173,18 @@ fn publish_grid(e: &DrumEngine) {
         }
         j.push_str(&format!("{}", e.part_params(Part::from_index(p).unwrap()).send));
     }
+    // Channel strip per part: [fmode, fcut, fres, dtype, drv, dmix].
+    j.push_str("],\"strip\":[");
+    for p in 0..rinsynth_drum::PART_COUNT {
+        if p > 0 {
+            j.push(',');
+        }
+        let pp = e.part_params(Part::from_index(p).unwrap());
+        j.push_str(&format!(
+            "[{},{},{},{},{},{}]",
+            pp.fmode, pp.fcut, pp.fres, pp.dtype, pp.drv, pp.dmix
+        ));
+    }
     j.push_str("]}");
     app::publish_grid(j);
 }
