@@ -155,6 +155,24 @@ fn publish_grid(e: &DrumEngine) {
         }
         j.push(']');
     }
+    // FX slot kinds + per-part sends mirror the knobs the page edits, so a
+    // reload restores UI state (and the values are remotely observable).
+    j.push_str("],\"fx\":[");
+    for s in 0..3 {
+        if s > 0 {
+            j.push(',');
+        }
+        j.push('"');
+        j.push_str(e.fx_kind(s).name());
+        j.push('"');
+    }
+    j.push_str("],\"send\":[");
+    for p in 0..rinsynth_drum::PART_COUNT {
+        if p > 0 {
+            j.push(',');
+        }
+        j.push_str(&format!("{}", e.part_params(Part::from_index(p).unwrap()).send));
+    }
     j.push_str("]}");
     app::publish_grid(j);
 }
@@ -315,6 +333,10 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
         control::set_render_blocks(blocks);
 
         control::set_loop_stage(7);
+        if grid_dirty {
+            publish_grid(&engine);
+            grid_dirty = false;
+        }
         if blocks >= mon_next {
             control::set_render_stats(
                 if n_us > 0 { (sum_us / n_us) as u32 } else { 0 },
@@ -332,10 +354,6 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 engine.active_voices(),
                 peak,
             );
-            if grid_dirty {
-                publish_grid(&engine);
-                grid_dirty = false;
-            }
             mon_next = blocks.wrapping_add((SAMPLE_RATE / FRAMES as u32) * 10);
             sum_us = 0;
             n_us = 0;

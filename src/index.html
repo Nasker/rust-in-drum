@@ -285,8 +285,6 @@ function fetchGrid() {
       playBtn.textContent = playing ? 'STOP' : 'PLAY';
     }
     lastHead = g.step;
-    document.querySelectorAll('.step.head').forEach(e => e.classList.remove('head'));
-    if (g.play) for (let p = 0; p < 12; p++) cells[p][g.step].classList.add('head');
   }).catch(() => {});
 }
 setInterval(fetchGrid, 800);
