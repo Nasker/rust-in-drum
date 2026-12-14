@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>RUST IN DRUM</title>
+<style>
+  :root {
+    --bg: #17181a;
+    --panel: #222428;
+    --panel-border: #35383d;
+    --shadow: #0a0b0c;
+    --ink: #d8d8d2;
+    --dim: #8a8d92;
+    --orange: #e8601e;          /* 909 transport orange */
+    --orange-dark: #a83f10;
+    --orange-light: #ff8a4d;
+    --red: #d43a2a;
+    --teal: #3ec9b8;
+    --grid-on: #e8601e;
+    --grid-accent: #f0b44d;
+    --grid-off: #2e3136;
+    --grid-beat: #3a3e44;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  body {
+    background: var(--bg);
+    background-image: repeating-linear-gradient(0deg, rgba(0,0,0,.15) 0 1px, transparent 1px 3px);
+    color: var(--ink);
+    font: 12px/1.35 system-ui, -apple-system, sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh; padding: 8px 12px 16px; gap: 8px;
+    user-select: none; touch-action: manipulation;
+  }
+  .topbar {
+    width: 100%; max-width: 1140px;
+    background: linear-gradient(180deg, #2b2e33 0%, #1b1d20 100%);
+    border: 1px solid var(--panel-border); border-radius: 4px;
+    box-shadow: 2px 2px 4px var(--shadow);
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+    padding: 12px 16px;
+  }
+  .topbar .ver { font: 10px monospace; color: var(--dim); justify-self: start; }
+  .topbar h1 { font-size: 18px; letter-spacing: .25em; color: var(--orange); font-weight: 800; }
+  .topbar .sub { font-size: 9px; letter-spacing: .3em; color: var(--dim); text-transform: uppercase; justify-self: end; }
+  .panel {
+    width: 100%; max-width: 1140px;
+    background: var(--panel); border: 1px solid var(--panel-border);
+    border-radius: 4px; padding: 10px 12px;
+    box-shadow: 2px 2px 4px var(--shadow);
+  }
+  .panel h2 { font-size: 10px; letter-spacing: .2em; color: var(--dim); margin-bottom: 8px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button {
+    padding: 7px 14px; border: 1px solid var(--panel-border); border-radius: 3px;
+    background: #2e3136; color: var(--ink); font-weight: 700; font-size: 12px;
+    letter-spacing: .06em; cursor: pointer;
+    box-shadow: 0 2px 0 rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.06);
+  }
+  button:hover { border-color: var(--orange-dark); color: var(--orange-light); }
+  button.lit { background: var(--orange); border-color: var(--orange-light); color: #1c0e05; }
+  button.play { background: var(--orange); color: #1c0e05; min-width: 76px; }
+  button.play.on { background: var(--teal); border-color: var(--teal); }
+  input[type=range] { -webkit-appearance: none; width: 120px; height: 4px; background: #3a3e44; border-radius: 2px; }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 16px; height: 16px; border-radius: 3px;
+    background: var(--orange); border: 1px solid var(--orange-dark); cursor: pointer;
+  }
+  .lbl { font: 10px monospace; color: var(--dim); min-width: 34px; }
+  .val { font: 10px monospace; color: var(--orange-light); min-width: 36px; }
+  /* step grid */
+  .grid { display: grid; grid-template-columns: 84px repeat(16, 1fr); gap: 3px; }
+  .grid .pname {
+    display: flex; align-items: center; justify-content: space-between;
+    font: 10px monospace; color: var(--ink); padding: 0 4px; cursor: pointer;
+  }
+  .grid .pname.sel { color: var(--orange-light); }
+  .grid .pname .pad { cursor: pointer; color: var(--dim); padding: 2px 6px; }
+  .grid .pname .pad:hover { color: var(--orange); }
+  .step {
+    height: 30px; border: 1px solid var(--panel-border); border-radius: 2px;
+    background: var(--grid-off); cursor: pointer;
+  }
+  .step.beat { background: var(--grid-beat); }
+  .step.on { background: var(--grid-on); border-color: var(--orange-light); }
+  .step.acc { background: var(--grid-accent); }
+  .step.head { outline: 2px solid var(--teal); }
+  .sliders { display: flex; gap: 14px; flex-wrap: wrap; }
+  .sg { display: flex; flex-direction: column; align-items: center; gap: 3px; }
+  .sg input { width: 90px; }
+  .pats { display: flex; gap: 4px; }
+  .pats button { min-width: 30px; padding: 6px 0; }
+  #msg { font: 10px monospace; color: var(--teal); min-height: 14px; }
+  select { background: #2e3136; color: var(--ink); border: 1px solid var(--panel-border); padding: 4px 6px; font: 12px monospace; }
+  .fxrow { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <span class="ver" id="ver"></span>
+  <h1>RUST IN DRUM</h1>
+  <span class="sub">808-909 hybrid</span>
+</div>
+
+<div class="panel">
+  <h2>TRANSPORT</h2>
+  <div class="row">
+    <button class="play" id="play">PLAY</button>
+    <span class="lbl">BPM</span><input type="range" id="bpm" min="60" max="200" value="120"><span class="val" id="bpmv">120</span>
+    <span class="lbl">SWNG</span><input type="range" id="swing" min="0" max="75" value="0"><span class="val" id="swingv">0%</span>
+    <span class="lbl">DRV</span><input type="range" id="drive" min="0" max="100" value="0"><span class="val" id="drivev">0</span>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <span class="lbl">PAT</span>
+    <div class="pats" id="pats"></div>
+    <button id="clr">CLEAR</button>
+    <button id="save">SAVE</button>
+    <button id="load">LOAD</button>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<div class="panel">
+  <h2>GRID — click toggles · right-click accent · ▶ test pad</h2>
+  <div class="grid" id="grid"></div>
+</div>
+
+<div class="panel">
+  <h2>PART — <span id="part-name">BD</span> <select id="eng"><option value="0">model</option><option value="1">sample</option></select> <input type="file" id="smp" accept=".wav,.raw,audio/*" style="display:none"><button id="upl">UPLOAD</button></h2>
+  <div class="sliders" id="psliders"></div>
+</div>
+
+<div class="panel">
+  <h2>SEND FX — 3 serial slots, wet-only</h2>
+  <div id="fx"></div>
+</div>
+
+<script>
+const PARTS = ["BD","SD","LT","MT","HT","CH","OH","CY","RD","CP","RS","CB"];
+const PPARAMS = [["tune","TUNE"],["decay","DECAY"],["tone","TONE"],["level","LEVEL"],["pan","PAN"],["send","SEND"]];
+const FXKINDS = ["off","delay","reverb","dist","chorus"];
+let ws = null, lastCmdAt = 0, curPart = 0, grid = null, playing = false;
+
+function connectWs() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onclose = () => setTimeout(connectWs, 2000);
+}
+connectWs();
+
+function sendRaw(q) {
+  lastCmdAt = Date.now();
+  if (ws && ws.readyState === WebSocket.OPEN) { try { ws.send(q); return; } catch (_) {} }
+  fetch('/cmd?' + q).catch(() => {});
+}
+const cmd = q => sendRaw(q);
+
+// ---- transport ----
+const playBtn = document.getElementById('play');
+playBtn.onclick = () => { playing = !playing; playBtn.className = 'play' + (playing ? ' on' : ''); playBtn.textContent = playing ? 'STOP' : 'PLAY'; cmd(`k=tr&v=${playing?1:0}`); };
+document.getElementById('bpm').oninput = e => { document.getElementById('bpmv').textContent = e.target.value; cmd(`k=bpm&v=${e.target.value}`); };
+document.getElementById('swing').oninput = e => { document.getElementById('swingv').textContent = e.target.value + '%'; cmd(`k=swing&v=${e.target.value/100}`); };
+document.getElementById('drive').oninput = e => { document.getElementById('drivev').textContent = e.target.value; cmd(`k=drive&v=${e.target.value/100}`); };
+const pats = document.getElementById('pats');
+let curPat = 0;
+for (let i = 0; i < 8; i++) {
+  const b = document.createElement('button');
+  b.textContent = i + 1;
+  if (i === 0) b.classList.add('lit');
+  b.onclick = () => { curPat = i; [...pats.children].forEach((c,j)=>c.classList.toggle('lit', j===i)); cmd(`k=pat&v=${i}`); fetchGrid(); };
+  pats.appendChild(b);
+}
+document.getElementById('clr').onclick = () => { cmd('k=clr'); setTimeout(fetchGrid, 300); };
+document.getElementById('save').onclick = () => { cmd('k=save'); msg('saved to NVS'); };
+document.getElementById('load').onclick = () => { cmd('k=load'); setTimeout(fetchGrid, 400); msg('loaded'); };
+function msg(t) { document.getElementById('msg').textContent = t; setTimeout(()=>document.getElementById('msg').textContent='', 2500); }
+
+// ---- grid ----
+const gridEl = document.getElementById('grid');
+const cells = [];
+for (let p = 0; p < 12; p++) {
+  const name = document.createElement('div');
+  name.className = 'pname';
+  name.innerHTML = `<span>${PARTS[p]}</span><span class="pad">&#9654;</span>`;
+  name.querySelector('span').onclick = () => selectPart(p);
+  name.querySelector('.pad').onclick = e => { e.stopPropagation(); cmd(`k=hit&p=${p}&v=0.87`); };
+  name.dataset.p = p;
+  gridEl.appendChild(name);
+  cells[p] = [];
+  for (let s = 0; s < 16; s++) {
+    const st = document.createElement('div');
+    st.className = 'step' + (s % 4 === 0 ? ' beat' : '');
+    st.oncontextmenu = e => e.preventDefault();
+    st.onpointerdown = e => {
+      e.preventDefault();
+      const cur = grid ? grid.steps[p][s] : 0;
+      const v = e.button === 2 ? (cur ? 0 : 127) : (cur ? 0 : 90);
+      cmd(`k=step&p=${p}&s=${s}&v=${v/127}`);
+      paint(st, v);
+      if (grid) grid.steps[p][s] = v;
+    };
+    cells[p].push(st);
+    gridEl.appendChild(st);
+  }
+}
+function paint(el, v) {
+  el.className = 'step' + (v === 0 ? '' : v > 110 ? ' acc' : ' on') + (el.classList.contains('head') ? ' head' : '');
+}
+function selectPart(p) {
+  curPart = p;
+  document.getElementById('part-name').textContent = PARTS[p];
+  document.querySelectorAll('.pname').forEach(n => n.classList.toggle('sel', +n.dataset.p === p));
+}
+selectPart(0);
+
+// ---- part params ----
+const psl = document.getElementById('psliders');
+for (const [k, label] of PPARAMS) {
+  const g = document.createElement('div');
+  g.className = 'sg';
+  g.innerHTML = `<span class="lbl">${label}</span><input type="range" min="0" max="100" value="${k==='level'?80:k==='pan'?50:50}" id="pp-${k}"><span class="val" id="pv-${k}"></span>`;
+  psl.appendChild(g);
+  const el = g.querySelector('input');
+  el.oninput = () => { g.querySelector('.val').textContent = el.value; cmd(`k=pp&p=${curPart}&n=${k}&v=${el.value/100}`); };
+  g.querySelector('.val').textContent = el.value;
+}
+document.getElementById('eng').onchange = e => cmd(`k=eng&p=${curPart}&v=${e.target.value}`);
+const smpInput = document.getElementById('smp');
+document.getElementById('upl').onclick = () => smpInput.click();
+smpInput.onchange = async () => {
+  const f = smpInput.files[0];
+  if (!f) return;
+  const ac = new AudioContext();
+  const ab = await ac.decodeAudioData(await f.arrayBuffer());
+  const ch = ab.getChannelData(0); // mono: first channel, resampled to 44.1k below
+  const ratio = ab.sampleRate / 44100;
+  const n = Math.min(Math.floor(ch.length / ratio), 66000);
+  const pcm = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const s = ch[Math.floor(i * ratio)];
+    pcm[i] = Math.max(-32768, Math.min(32767, Math.round(s * 32767)));
+  }
+  const r = await fetch(`/sample?part=${curPart}`, {method:'POST', body: pcm.buffer});
+  const j = await r.json();
+  msg(j.ok ? `loaded ${j.frames} frames into ${PARTS[curPart]}` : `rejected: ${j.err||r.status}`);
+  smpInput.value = '';
+};
+
+// ---- send FX ----
+const fxEl = document.getElementById('fx');
+for (let s = 0; s < 3; s++) {
+  const row = document.createElement('div');
+  row.className = 'fxrow';
+  row.innerHTML = `<span class="lbl">FX${s+1}</span><select>${FXKINDS.map(k=>`<option>${k}</option>`).join('')}</select>`;
+  const sel = row.querySelector('select');
+  sel.onchange = () => cmd(`k=fx&s=${s}&n=${sel.value}`);
+  for (let i = 0; i < 2; i++) {
+    const inp = document.createElement('input');
+    inp.type = 'range'; inp.min = 0; inp.max = 100; inp.value = 40;
+    inp.oninput = () => cmd(`k=fxp&s=${s}&i=${i}&v=${inp.value/100}`);
+    row.appendChild(inp);
+  }
+  fxEl.appendChild(row);
+}
+
+// ---- state mirror ----
+let lastHead = -1;
+function fetchGrid() {
+  fetch('/grid').then(r => r.json()).then(g => {
+    grid = g;
+    if (Date.now() - lastCmdAt > 1500) {
+      document.getElementById('bpm').value = Math.round(g.bpm);
+      document.getElementById('bpmv').textContent = Math.round(g.bpm);
+      document.getElementById('swing').value = Math.round(g.swing * 100);
+      document.getElementById('swingv').textContent = Math.round(g.swing * 100) + '%';
+      if (g.pat !== curPat) {
+        curPat = g.pat;
+        [...pats.children].forEach((c,j)=>c.classList.toggle('lit', j===curPat));
+      }
+    }
+    for (let p = 0; p < 12; p++)
+      for (let s = 0; s < 16; s++) paint(cells[p][s], g.steps[p][s]);
+    if (g.play !== playing) {
+      playing = g.play;
+      playBtn.className = 'play' + (playing ? ' on' : '');
+      playBtn.textContent = playing ? 'STOP' : 'PLAY';
+    }
+    lastHead = g.step;
+    document.querySelectorAll('.step.head').forEach(e => e.classList.remove('head'));
+    if (g.play) for (let p = 0; p < 12; p++) cells[p][g.step].classList.add('head');
+  }).catch(() => {});
+}
+setInterval(fetchGrid, 800);
+fetchGrid();
+</script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+# Pin the partition table + flash size so `espflash flash`/`save-image` can
+# never silently revert to the generated 4 MB single-factory layout.
+[idf_format_args]
+partition_table = "partitions.csv"
+flash_size = "16mb"

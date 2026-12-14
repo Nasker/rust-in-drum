@@ -1,0 +1,10 @@
+/target
+/.embuild
+.sdkconfig
+build/
+*.bin
+debug
+**/*.rs.bk
+*.pdb
+**/mutants.out*/
+rustc-ice-*.txt

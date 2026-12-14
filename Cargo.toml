@@ -1,0 +1,44 @@
+[package]
+name = "rinsynth-drum-esp32"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+log = "0.4"
+anyhow = "1"
+# Shared model — types, events.
+rinsynth-model = { path = "../audio-tools/crates/rinsynth-model", default-features = false }
+# Firmware framework — host-testable control/navigation/render policies.
+rinsynth-fw = { path = "../audio-tools/crates/rinsynth-fw" }
+# Drum engine — 808/909-style hybrid voices + step sequencer.
+rinsynth-drum = { path = "../audio-tools/crates/rinsynth-drum" }
+
+[target.'cfg(target_os = "espidf")'.dependencies]
+esp-idf-sys = { version = "0.38", features = ["binstart", "native"] }
+esp-idf-hal = "0.47"
+esp-idf-svc = "0.53"
+embedded-svc = "0.28"
+# ESP32-S3 hardware adapters shared by all firmwares (display/input/status/
+# web/usb-midi/ota). ESP-only — never compiled for host tests.
+rinsynth-esp32-hw = { path = "../audio-tools/crates/rinsynth-esp32-hw" }
+
+[build-dependencies]
+embuild = { version = "0.33", features = ["espidf"] }
+
+[features]
+# ESP32S3 Dev Board pinout — see main.rs pinout comment.
+devboard = []
+
+# Xtensa LLVM-21 backend regression: any serde f32 Deserialize impl hits
+# "Cannot select PCREL_WRAPPER" at opt level > 0. Model crate compiled
+# unoptimized until a fixed toolchain ships.
+[profile.release.package.rinsynth-model]
+opt-level = 0
+
+# mDNS responder — rustinsynth.local on SoftAP and joined LAN.
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/mdns", version = "1.*" }
+
+# USB-MIDI device shim (TinyUSB descriptors) lives in the shared hw crate.
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["../audio-tools/crates/rinsynth-esp32-hw/components/rin_usb_device"]

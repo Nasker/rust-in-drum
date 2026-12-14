@@ -1,0 +1,10 @@
+# Name,   Type, SubType, Offset,    Size,     Flags
+# OTA layout: two app slots + otadata; SPIFFS keeps its full budget.
+# Flashing this table changes the boot path — requires UART flash with
+# espflash --partition-table (OTA itself can never rewrite the table).
+nvs,      data, nvs,     0x9000,    0x6000,
+phy_init, data, phy,     0xf000,    0x1000,
+otadata,  data, ota,     0x10000,   0x2000,
+ota_0,    app,  ota_0,   0x20000,   0x380000,
+ota_1,    app,  ota_1,   0x3a0000,  0x380000,
+storage,  data, spiffs,  0x720000,  0x8e0000,
