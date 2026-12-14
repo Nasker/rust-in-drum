@@ -160,17 +160,19 @@ fn publish_grid(e: &DrumEngine) {
 }
 
 fn run(mut tx: I2sDriver<'static, I2sTx>) {
+    // Channel starts READY — writes stall until the DMA clock runs.
+    tx.tx_enable().expect("tx_enable");
     let mut events = control::event_receiver().expect("event receiver");
     let mut rt = control::rt_receiver().expect("rt receiver");
     let mut cmds = app::command_consumer().expect("drum command receiver");
     let mut engine = DrumEngine::new(SAMPLE_RATE);
 
-    if patterns_load(&mut engine) {
-        info!("drum: patterns loaded from NVS");
-    } else {
-        starter_pattern(&mut engine);
-        info!("drum: starter pattern written");
-    }
+    // NVS pattern load is deferred until the web stack has initialized the
+    // NVS partition (web::start owns it — nvs_open before that races init).
+    // The starter groove plays meanwhile; saved patterns land on top.
+    starter_pattern(&mut engine);
+    info!("drum: starter pattern written");
+    let mut pats_loaded = false;
     publish_grid(&engine);
     // Boot demo: play the first pattern ~30 s or until live input.
     engine.seq.transport(Transport::Start);
@@ -187,6 +189,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
     let mut step_buf = [rinsynth_model::types::StereoSample::ZERO; FRAMES];
 
     loop {
+        control::set_loop_stage(1);
         while let Some(ev) = events.pop() {
             match ev.kind {
                 SynthEventKind::NoteOn => {
@@ -202,6 +205,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 _ => {}
             }
         }
+        control::set_loop_stage(2);
         while let Some(b) = rt.pop() {
             match b {
                 0xF8 => engine.seq.midi_clock(),
@@ -211,6 +215,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 _ => {}
             }
         }
+        control::set_loop_stage(3);
         while let Some(cmd) = cmds.pop() {
             grid_dirty = true;
             match cmd {
@@ -255,6 +260,14 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 DrumCommand::Drive(v) => engine.set_drive(v),
             }
         }
+        control::set_loop_stage(4);
+        if !pats_loaded && control::web_ready() {
+            pats_loaded = true;
+            if patterns_load(&mut engine) {
+                info!("drum: patterns loaded from NVS");
+                grid_dirty = true;
+            }
+        }
         if let Some((part, data)) = app::take_upload() {
             if let Some(p) = Part::from_index(part as usize) {
                 engine.load_sample(p, &data);
@@ -272,6 +285,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
             }
         }
 
+        control::set_loop_stage(5);
         let mut peak = 0.0f32;
         let t0 = unsafe { esp_timer_get_time() };
         engine.process_block(&mut step_buf);
@@ -293,11 +307,14 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
         }
         control::set_active_voices(engine.active_voices());
 
+        control::set_loop_stage(6);
         if tx.write(renderer.bytes(), 1000).is_err() {
             status::notify(status::Event::Overload);
         }
         blocks = blocks.wrapping_add(1);
+        control::set_render_blocks(blocks);
 
+        control::set_loop_stage(7);
         if blocks >= mon_next {
             control::set_render_stats(
                 if n_us > 0 { (sum_us / n_us) as u32 } else { 0 },
@@ -325,5 +342,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
             worst_us = 0;
             lates = 0;
         }
+        control::set_loop_stage(0);
+        esp_idf_hal::delay::FreeRtos::delay_ms(0);
     }
 }
