@@ -67,14 +67,29 @@ const PATS_BLOB_LEN: usize = rinsynth_drum::PATTERN_COUNT * rinsynth_drum::PART_
 /// stays well under the 5.8 ms render deadline.
 fn blob_write(path: &str, blob: &[u8]) -> bool {
     use std::io::Write;
+    // Identical blob already on flash → skip the write: a read costs no bus
+    // suspend, while the write+rename costs programs and eventually an erase.
+    if let Ok(cur) = std::fs::read(path) {
+        if cur == blob {
+            control::set_nvs_err(true, 4 << 24);
+            return true;
+        }
+    }
     let tmp = format!("{path}.tmp");
     let res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        for chunk in blob.chunks(256) {
-            f.write_all(chunk)?;
-            std::thread::sleep(std::time::Duration::from_millis(4));
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            for chunk in blob.chunks(512) {
+                f.write_all(chunk)?;
+                // Sleeps quantize to the 10 ms tick — this bounds suspend
+                // duty-cycle (~2 chunks/tick), not just chunk size.
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            f.flush()?;
         }
-        f.flush()?;
+        // SPIFFS_rename refuses an existing destination (ERR_CONFLICTING_NAME)
+        // — remove it first. The no-file window is one VFS call.
+        let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp, path)
     })();
     match res {
@@ -145,7 +160,7 @@ fn patterns_load(e: &mut DrumEngine) -> bool {
 /// Kit blob (`/spiffs/kit.bin`): engine+fmode+dtype per part, then the ten
 /// float params per part, then fx slot kinds + master drive. Layout is
 /// explicit-field — survives struct changes.
-const KIT_BLOB_LEN: usize = rinsynth_drum::PART_COUNT * 43 + 3 + 4;
+const KIT_BLOB_LEN: usize = rinsynth_drum::PART_COUNT * 43 + 3 + 4 + 24;
 
 fn fx_kind_u8(k: rinsynth_drum::FxKind) -> u8 {
     match k {
@@ -192,11 +207,18 @@ fn kit_save(e: &DrumEngine) {
         blob.push(fx_kind_u8(e.fx_kind(s)));
     }
     blob.extend_from_slice(&e.drive().to_le_bytes());
+    for s in 0..3 {
+        for i in 0..2 {
+            blob.extend_from_slice(&e.fx_param(s, i).to_le_bytes());
+        }
+    }
     app::queue_save(app::SaveJob::Blob("/spiffs/kit.bin", blob));
 }
 
 fn kit_load(e: &mut DrumEngine) -> bool {
-    let Some(blob) = blob_read("/spiffs/kit.bin", KIT_BLOB_LEN) else {
+    // Min len = pre-fxp layout; the trailing 24 B of slot params is applied
+    // only when present (set_fx_kind already installed kind defaults).
+    let Some(blob) = blob_read("/spiffs/kit.bin", KIT_BLOB_LEN - 24) else {
         return false;
     };
     let mut off = 0usize;
@@ -229,6 +251,16 @@ fn kit_load(e: &mut DrumEngine) -> bool {
         off += 1;
     }
     e.set_drive_raw(f32::from_le_bytes(blob[off..off + 4].try_into().unwrap()));
+    off += 4;
+    if blob.len() >= off + 24 {
+        for s in 0..3 {
+            for i in 0..2 {
+                let v = f32::from_le_bytes(blob[off..off + 4].try_into().unwrap());
+                off += 4;
+                e.set_fx_param(s, i, v);
+            }
+        }
+    }
     true
 }
 
@@ -336,6 +368,14 @@ fn publish_grid(e: &DrumEngine) {
             (e.engine(Part::from_index(p).unwrap()) == rinsynth_drum::EngineKind::Sample) as u8
         ));
     }
+    // FX slot normalized params — restores the slot sliders on reload.
+    j.push_str("],\"fxp\":[");
+    for s in 0..3 {
+        if s > 0 {
+            j.push(',');
+        }
+        j.push_str(&format!("[{},{}]", e.fx_param(s, 0), e.fx_param(s, 1)));
+    }
     // Channel strip per part: [fmode, fcut, fres, dtype, drv, dmix].
     j.push_str("],\"strip\":[");
     for p in 0..rinsynth_drum::PART_COUNT {
@@ -361,6 +401,16 @@ extern "C" fn save_worker_trampoline(_: *mut core::ffi::c_void) {
 }
 
 fn save_worker() {
+    // Sweep orphan .tmp files — residue of writes whose rename failed (the
+    // old code hit ERR_CONFLICTING_NAME on every overwrite). The real file
+    // always has a consistent (if older) blob; RAM holds the newest state.
+    if let Ok(dir) = std::fs::read_dir("/spiffs") {
+        for e in dir.flatten() {
+            if e.file_name().to_string_lossy().ends_with(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     loop {
         for job in app::take_save_jobs() {
             match job {

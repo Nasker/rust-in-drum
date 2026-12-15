@@ -327,6 +327,11 @@ function fetchGrid() {
       }
       refreshStrip();
       if (g.fx) document.querySelectorAll('#fx select').forEach((s,i)=>{ if (g.fx[i]) s.value = g.fx[i]; });
+      if (g.fxp) document.querySelectorAll('#fx .fxrow').forEach((row,i)=>{
+        if (g.fxp[i]) row.querySelectorAll('input').forEach((inp,j)=>{
+          if (g.fxp[i][j] !== undefined) inp.value = Math.round(g.fxp[i][j] * 100);
+        });
+      });
     }
     for (let p = 0; p < 12; p++)
       for (let s = 0; s < 16; s++) paint(cells[p][s], g.steps[p][s]);
