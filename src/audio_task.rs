@@ -122,7 +122,7 @@ fn blob_read(path: &str, min_len: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn patterns_save(e: &DrumEngine) {
+fn pats_blob(e: &DrumEngine) -> Vec<u8> {
     let mut blob = Vec::with_capacity(PATS_BLOB_LEN + 8);
     for pat in e.seq.patterns.iter() {
         for row in pat.steps.iter() {
@@ -131,30 +131,39 @@ fn patterns_save(e: &DrumEngine) {
     }
     blob.extend_from_slice(&e.seq.bpm().to_le_bytes());
     blob.extend_from_slice(&e.seq.swing().to_le_bytes());
-    app::queue_save(app::SaveJob::Blob("/spiffs/pats.bin", blob));
+    blob
+}
+
+fn pats_apply(e: &mut DrumEngine, blob: &[u8]) -> bool {
+    if blob.len() < PATS_BLOB_LEN {
+        return false;
+    }
+    let mut off = 0usize;
+    for pat in e.seq.patterns.iter_mut() {
+        for row in pat.steps.iter_mut() {
+            row.copy_from_slice(&blob[off..off + rinsynth_drum::STEPS]);
+            off += rinsynth_drum::STEPS;
+        }
+    }
+    if blob.len() >= PATS_BLOB_LEN + 8 {
+        e.seq
+            .set_bpm(f32::from_le_bytes(blob[off..off + 4].try_into().unwrap()));
+        e.seq.set_swing(f32::from_le_bytes(
+            blob[off + 4..off + 8].try_into().unwrap(),
+        ));
+    }
+    true
+}
+
+fn patterns_save(e: &DrumEngine) {
+    app::queue_save(app::SaveJob::Blob("/spiffs/pats.bin", pats_blob(e)));
 }
 
 fn patterns_load(e: &mut DrumEngine) -> bool {
     let Some(blob) = blob_read("/spiffs/pats.bin", PATS_BLOB_LEN) else {
         return false;
     };
-    {
-        let mut off = 0usize;
-        for pat in e.seq.patterns.iter_mut() {
-            for row in pat.steps.iter_mut() {
-                row.copy_from_slice(&blob[off..off + rinsynth_drum::STEPS]);
-                off += rinsynth_drum::STEPS;
-            }
-        }
-        if blob.len() >= PATS_BLOB_LEN + 8 {
-            e.seq
-                .set_bpm(f32::from_le_bytes(blob[off..off + 4].try_into().unwrap()));
-            e.seq.set_swing(f32::from_le_bytes(
-                blob[off + 4..off + 8].try_into().unwrap(),
-            ));
-        }
-        true
-    }
+    pats_apply(e, &blob)
 }
 
 /// Kit blob (`/spiffs/kit.bin`): engine+fmode+dtype per part, then the ten
@@ -188,7 +197,7 @@ fn fx_kind_from_u8(v: u8) -> rinsynth_drum::FxKind {
     }
 }
 
-fn kit_save(e: &DrumEngine) {
+fn kit_blob(e: &DrumEngine) -> Vec<u8> {
     let mut blob = Vec::with_capacity(KIT_BLOB_LEN);
     for p in 0..rinsynth_drum::PART_COUNT {
         let part = Part::from_index(p).unwrap();
@@ -212,15 +221,15 @@ fn kit_save(e: &DrumEngine) {
             blob.extend_from_slice(&e.fx_param(s, i).to_le_bytes());
         }
     }
-    app::queue_save(app::SaveJob::Blob("/spiffs/kit.bin", blob));
+    blob
 }
 
-fn kit_load(e: &mut DrumEngine) -> bool {
+fn kit_apply(e: &mut DrumEngine, blob: &[u8]) -> bool {
     // Min len = pre-fxp layout; the trailing 24 B of slot params is applied
     // only when present (set_fx_kind already installed kind defaults).
-    let Some(blob) = blob_read("/spiffs/kit.bin", KIT_BLOB_LEN - 24) else {
+    if blob.len() < KIT_BLOB_LEN - 24 {
         return false;
-    };
+    }
     let mut off = 0usize;
     for p in 0..rinsynth_drum::PART_COUNT {
         let part = Part::from_index(p).unwrap();
@@ -264,6 +273,17 @@ fn kit_load(e: &mut DrumEngine) -> bool {
     true
 }
 
+fn kit_save(e: &DrumEngine) {
+    app::queue_save(app::SaveJob::Blob("/spiffs/kit.bin", kit_blob(e)));
+}
+
+fn kit_load(e: &mut DrumEngine) -> bool {
+    let Some(blob) = blob_read("/spiffs/kit.bin", KIT_BLOB_LEN - 24) else {
+        return false;
+    };
+    kit_apply(e, &blob)
+}
+
 /// Sample slots → `/spiffs/p{N}.s16` (s16le mono). Save queues one job per
 /// slot — only the f32→Vec snapshot copy runs on the render task; the
 /// worker converts and writes with bus pacing.
@@ -296,6 +316,109 @@ fn samples_load_one(e: &mut DrumEngine, p: usize) {
     if e.engine(part) == rinsynth_drum::EngineKind::Sample && !e.has_sample(part) {
         e.set_engine(part, rinsynth_drum::EngineKind::Model);
     }
+}
+
+// -- named presets ---------------------------------------------------------
+// `/spiffs/prs_<name>.pak`: "RDPK" ver1 + kit blob + pats blob + sample mask
+// + s16 payloads. One file per snapshot — save/delete/list stay trivial.
+
+const PRESET_MAGIC: &[u8; 4] = b"RDPK";
+
+fn preset_path(name: &str) -> String {
+    format!("/spiffs/prs_{name}.pak")
+}
+
+fn f32_to_s16(data: &[f32]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity(data.len() * 2);
+    for s in data {
+        raw.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    raw
+}
+
+fn preset_save(e: &DrumEngine, name: &str) {
+    let kit = kit_blob(e);
+    let pats = pats_blob(e);
+    let mut mask = 0u16;
+    let mut payload = Vec::new();
+    for p in 0..rinsynth_drum::PART_COUNT {
+        let d = e.sample_data(Part::from_index(p).unwrap());
+        if !d.is_empty() {
+            mask |= 1 << p;
+            payload.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&f32_to_s16(d));
+        }
+    }
+    let mut pak = Vec::with_capacity(11 + kit.len() + pats.len() + payload.len());
+    pak.extend_from_slice(PRESET_MAGIC);
+    pak.push(1);
+    pak.extend_from_slice(&(kit.len() as u32).to_le_bytes());
+    pak.extend_from_slice(&kit);
+    pak.extend_from_slice(&(pats.len() as u32).to_le_bytes());
+    pak.extend_from_slice(&pats);
+    pak.extend_from_slice(&mask.to_le_bytes());
+    pak.extend_from_slice(&payload);
+    app::queue_save(app::SaveJob::PresetWrite(name.to_string(), pak));
+}
+
+/// Load a preset pak straight into the engine (reads don't suspend the
+/// flash bus — only program/erase do), then queue live-file saves so the
+/// recalled snapshot also survives the next reboot.
+fn preset_load(e: &mut DrumEngine, name: &str) -> bool {
+    let Ok(pak) = std::fs::read(preset_path(name)) else {
+        return false;
+    };
+    let u32at = |o: usize| u32::from_le_bytes(pak[o..o + 4].try_into().unwrap());
+    if pak.len() < 11 || &pak[..4] != PRESET_MAGIC || pak[4] != 1 {
+        return false;
+    }
+    let mut off = 5usize;
+    let kit_len = u32at(off) as usize;
+    off += 4;
+    if pak.len() < off + kit_len + 6 || !kit_apply(e, &pak[off..off + kit_len]) {
+        return false;
+    }
+    off += kit_len;
+    let pats_len = u32at(off) as usize;
+    off += 4;
+    if pak.len() < off + pats_len + 2 || !pats_apply(e, &pak[off..off + pats_len]) {
+        return false;
+    }
+    off += pats_len;
+    let mask = u16::from_le_bytes(pak[off..off + 2].try_into().unwrap());
+    off += 2;
+    for p in 0..rinsynth_drum::PART_COUNT {
+        if mask & (1 << p) == 0 {
+            continue;
+        }
+        if pak.len() < off + 4 {
+            return false;
+        }
+        let n = u32at(off) as usize;
+        off += 4;
+        if pak.len() < off + n * 2 {
+            return false;
+        }
+        let data: Vec<f32> = pak[off..off + n * 2]
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+        off += n * 2;
+        let part = Part::from_index(p).unwrap();
+        e.load_sample(part, &data);
+        e.set_engine(part, rinsynth_drum::EngineKind::Sample);
+    }
+    // Sample-engine parts without a payload → back to model, same fixup.
+    for p in 0..rinsynth_drum::PART_COUNT {
+        let part = Part::from_index(p).unwrap();
+        if e.engine(part) == rinsynth_drum::EngineKind::Sample && !e.has_sample(part) {
+            e.set_engine(part, rinsynth_drum::EngineKind::Model);
+        }
+    }
+    kit_save(e);
+    patterns_save(e);
+    samples_save(e);
+    true
 }
 
 /// Starter groove for a fresh boot / empty bank: four-on-the-floor kick,
@@ -426,12 +549,7 @@ fn save_worker() {
                     }
                 }
                 app::SaveJob::SampleData(part, data) => {
-                    let mut raw = Vec::with_capacity(data.len() * 2);
-                    for s in &data {
-                        raw.extend_from_slice(
-                            &((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes(),
-                        );
-                    }
+                    let raw = f32_to_s16(&data);
                     let path = format!("/spiffs/p{part}.s16");
                     if blob_write(&path, &raw) {
                         info!("drum: sample p{} saved ({} frames)", part, data.len());
@@ -439,6 +557,15 @@ fn save_worker() {
                 }
                 app::SaveJob::ClearSample(part) => {
                     let _ = std::fs::remove_file(format!("/spiffs/p{part}.s16"));
+                }
+                app::SaveJob::PresetWrite(name, pak) => {
+                    let path = format!("/spiffs/prs_{name}.pak");
+                    if blob_write(&path, &pak) {
+                        info!("drum: preset '{}' saved ({} B)", name, pak.len());
+                    }
+                }
+                app::SaveJob::PresetDelete(name) => {
+                    let _ = std::fs::remove_file(format!("/spiffs/prs_{name}.pak"));
                 }
             }
         }
@@ -528,6 +655,19 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 kit_save(&engine);
             }
             grid_dirty = true;
+        }
+        // Named presets staged by /dpreset — one op per block edge.
+        if let Some((op, name)) = app::take_preset_op() {
+            grid_dirty = true;
+            match op {
+                1 => preset_save(&engine, &name),
+                2 => {
+                    if preset_load(&mut engine, &name) {
+                        info!("drum: preset '{}' loaded", name);
+                    }
+                }
+                _ => {}
+            }
         }
         while let Some(cmd) = cmds.pop() {
             grid_dirty = true;

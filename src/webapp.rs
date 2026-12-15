@@ -18,6 +18,7 @@ static WEBAPP: WebApp = WebApp {
     syx_handler: None,
     sample_handler: Some(sample_upload),
     grid_handler: Some(grid_json),
+    preset_handler: Some(dpreset),
 };
 
 /// Boot-time registration: page + command table + grid handler.
@@ -27,6 +28,56 @@ pub fn init() {
 
 fn grid_json() -> String {
     control::grid_json()
+}
+
+/// `GET /dpreset` — named kit+patterns+samples snapshots in `/spiffs/prs_*.pak`.
+///   bare            → {"presets":[...]} (sorted)
+///   op=save&n=name  → stage the snapshot on the audio task → SaveJob write
+///   op=load&n=name  → stage the recall on the audio task
+///   op=del&n=name   → worker unlink (no live state involved)
+fn dpreset(uri: &str) -> String {
+    let query = uri.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let op = query_param(query, "op").unwrap_or("list");
+    let name = query_param(query, "n")
+        .map(|n| {
+            n.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .take(20)
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    match op {
+        "save" | "load" if !name.is_empty() => {
+            control::push_preset_op(if op == "save" { 1 } else { 2 }, name);
+            "{\"ok\":true}".into()
+        }
+        "del" if !name.is_empty() => {
+            control::queue_save(control::SaveJob::PresetDelete(name));
+            "{\"ok\":true}".into()
+        }
+        "save" | "load" | "del" => "{\"ok\":false,\"err\":\"missing name\"}".into(),
+        _ => {
+            let mut names: Vec<String> = std::fs::read_dir("/spiffs")
+                .map(|rd| {
+                    rd.flatten()
+                        .filter_map(|e| {
+                            let n = e.file_name().to_string_lossy().to_string();
+                            n.strip_prefix("prs_")
+                                .and_then(|s| s.strip_suffix(".pak"))
+                                .map(|s| s.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            let list = names
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{\"presets\":[{list}]}}")
+        }
+    }
 }
 
 /// `POST /sample?part=N` — raw signed 16-bit LE mono @ 44.1 kHz. The web

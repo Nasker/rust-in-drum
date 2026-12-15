@@ -3,86 +3,73 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
-<title>RUST IN DRUM</title>
+<title>RUST IN SYNTH · DRUM</title>
+<link rel="stylesheet" href="/shell.css">
 <style>
   :root {
-    --bg: #17181a;
-    --panel: #222428;
-    --panel-border: #35383d;
-    --shadow: #0a0b0c;
-    --ink: #d8d8d2;
-    --dim: #8a8d92;
-    --orange: #e8601e;          /* 909 transport orange */
-    --orange-dark: #a83f10;
-    --orange-light: #ff8a4d;
-    --red: #d43a2a;
-    --teal: #3ec9b8;
+    /* Drum skin — 909-era orange on graphite; shell.css consumes these. */
+    --bg: #16181b;
+    --bg-blue: #16181b;
+    --bg-blue-light: #222529;
+    --panel-bg: #222529;
+    --panel-bg2: #191c1f;
+    --panel-border: #353a40;
+    --panel-shadow: #090a0b;
+    --grp-bg: rgba(12, 14, 16, 0.7);
+    --track-bg: #141619;
+    --logo-red: #d43a2a;
+    --logo-red-dark: #a02a1e;
+    --logo-red-light: #f0654f;
+    --chrome: #d8d8d2;
+    --chrome-light: #efeee6;
+    --gold: #f0b44d;
+    --gold-dark: #b07f2c;
+    --gold-light: #ffd080;
+    --toxic: #e8601e;            /* transport orange */
+    --toxic-dark: #a83f10;
+    --toxic-light: #ff8a4d;
+    --toxic-deep: #3d1f0e;
+    --toxic-ink: #1c0e05;
+    --toxic-dim: rgba(232, 96, 30, 0.35);
+    --steel-dark: #2c2f34;
+    --steel-med: #454a52;
+    --rust: #6b4a2c;
+    --lcd-bg: #d9e09a;
+    --lcd-ink: #2a2f10;
+    /* step grid */
     --grid-on: #e8601e;
     --grid-accent: #f0b44d;
     --grid-off: #2e3136;
     --grid-beat: #3a3e44;
+    --teal: #3ec9b8;
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
-  body {
-    background: var(--bg);
-    background-image: repeating-linear-gradient(0deg, rgba(0,0,0,.15) 0 1px, transparent 1px 3px);
-    color: var(--ink);
-    font: 12px/1.35 system-ui, -apple-system, sans-serif;
-    display: flex; flex-direction: column; align-items: center;
-    min-height: 100vh; padding: 8px 12px 16px; gap: 8px;
-    user-select: none; touch-action: manipulation;
-  }
-  .topbar {
-    width: 100%; max-width: 1140px;
-    background: linear-gradient(180deg, #2b2e33 0%, #1b1d20 100%);
-    border: 1px solid var(--panel-border); border-radius: 4px;
-    box-shadow: 2px 2px 4px var(--shadow);
-    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
-    padding: 12px 16px;
-  }
-  .topbar .ver { font: 10px monospace; color: var(--dim); justify-self: start; }
-  .topbar h1 { font-size: 18px; letter-spacing: .25em; color: var(--orange); font-weight: 800; }
-  .topbar .sub { font-size: 9px; letter-spacing: .3em; color: var(--dim); text-transform: uppercase; justify-self: end; }
-  .panel {
-    width: 100%; max-width: 1140px;
-    background: var(--panel); border: 1px solid var(--panel-border);
-    border-radius: 4px; padding: 10px 12px;
-    box-shadow: 2px 2px 4px var(--shadow);
-  }
-  .panel h2 { font-size: 10px; letter-spacing: .2em; color: var(--dim); margin-bottom: 8px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  button {
+  .row button, .mini-btn {
     padding: 7px 14px; border: 1px solid var(--panel-border); border-radius: 3px;
-    background: #2e3136; color: var(--ink); font-weight: 700; font-size: 12px;
+    background: #2e3136; color: var(--chrome); font-weight: 700; font-size: 12px;
     letter-spacing: .06em; cursor: pointer;
     box-shadow: 0 2px 0 rgba(0,0,0,.5), inset 0 1px 0 rgba(255,255,255,.06);
   }
-  button:hover { border-color: var(--orange-dark); color: var(--orange-light); }
-  button.lit { background: var(--orange); border-color: var(--orange-light); color: #1c0e05; }
-  button.play { background: var(--orange); color: #1c0e05; min-width: 76px; }
-  button.play.on { background: var(--teal); border-color: var(--teal); }
-  input[type=range] { -webkit-appearance: none; width: 120px; height: 4px; background: #3a3e44; border-radius: 2px; }
-  input[type=range]::-webkit-slider-thumb {
-    -webkit-appearance: none; width: 16px; height: 16px; border-radius: 3px;
-    background: var(--orange); border: 1px solid var(--orange-dark); cursor: pointer;
-  }
-  .lbl { font: 10px monospace; color: var(--dim); min-width: 34px; }
-  .val { font: 10px monospace; color: var(--orange-light); min-width: 36px; }
-  /* step grid */
+  .row button:hover, .mini-btn:hover { border-color: var(--toxic-dark); color: var(--toxic-light); }
+  .row button.lit { background: var(--toxic); border-color: var(--toxic-light); color: var(--toxic-ink); }
+  .row button.play { background: var(--toxic); color: var(--toxic-ink); min-width: 76px; }
+  .row button.play.on { background: var(--teal); border-color: var(--teal); }
+  .lbl { font: 10px monospace; color: var(--gold-dark); min-width: 34px; }
+  .val { font: 10px monospace; color: var(--toxic-light); min-width: 36px; }
   .grid { display: grid; grid-template-columns: 84px repeat(16, 1fr); gap: 3px; }
   .grid .pname {
     display: flex; align-items: center; justify-content: space-between;
-    font: 10px monospace; color: var(--ink); padding: 0 4px; cursor: pointer;
+    font: 10px monospace; color: var(--chrome); padding: 0 4px; cursor: pointer;
   }
-  .grid .pname.sel { color: var(--orange-light); }
-  .grid .pname .pad { cursor: pointer; color: var(--dim); padding: 2px 6px; }
-  .grid .pname .pad:hover { color: var(--orange); }
+  .grid .pname.sel { color: var(--toxic-light); }
+  .grid .pname .pad { cursor: pointer; color: var(--gold-dark); padding: 2px 6px; }
+  .grid .pname .pad:hover { color: var(--toxic); }
   .step {
     height: 30px; border: 1px solid var(--panel-border); border-radius: 2px;
     background: var(--grid-off); cursor: pointer;
   }
   .step.beat { background: var(--grid-beat); }
-  .step.on { background: var(--grid-on); border-color: var(--orange-light); }
+  .step.on { background: var(--grid-on); border-color: var(--toxic-light); }
   .step.acc { background: var(--grid-accent); }
   .step.head { outline: 2px solid var(--teal); }
   .sliders { display: flex; gap: 14px; flex-wrap: wrap; }
@@ -91,59 +78,162 @@
   .pats { display: flex; gap: 4px; }
   .pats button { min-width: 30px; padding: 6px 0; }
   #msg { font: 10px monospace; color: var(--teal); min-height: 14px; }
-  select { background: #2e3136; color: var(--ink); border: 1px solid var(--panel-border); padding: 4px 6px; font: 12px monospace; }
+  select { background: #2e3136; color: var(--chrome); border: 1px solid var(--panel-border); padding: 4px 6px; font: 12px monospace; }
   .fxrow { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
 </style>
 </head>
 <body>
+
 <div class="topbar">
-  <span class="ver" id="ver"></span>
-  <h1>RUST IN DRUM</h1>
-  <span class="sub">808-909 hybrid</span>
+  <span class="ver" id="ver">v0.1 · ESP32-S3</span>
+  <div class="chrome-title"></div>
+  <span class="subtitle">HYBRID RHYTHM COMPOSER</span>
 </div>
 
-<div class="panel">
-  <h2>TRANSPORT</h2>
-  <div class="row">
-    <button class="play" id="play">PLAY</button>
-    <span class="lbl">BPM</span><input type="range" id="bpm" min="60" max="200" value="120"><span class="val" id="bpmv">120</span>
-    <span class="lbl">SWNG</span><input type="range" id="swing" min="0" max="75" value="0"><span class="val" id="swingv">0%</span>
-    <span class="lbl">DRV</span><input type="range" id="drive" min="0" max="100" value="0"><span class="val" id="drivev">0</span>
+<div class="tabbar">
+  <div class="tabs">
+    <button class="active" data-tab="drum">DRUM MACHINE</button>
+    <button data-tab="presets">PRESETS</button>
+    <button data-tab="settings">SETTINGS</button>
   </div>
-  <div class="row" style="margin-top:8px">
-    <span class="lbl">PAT</span>
-    <div class="pats" id="pats"></div>
-    <button id="clr">CLEAR</button>
-    <button id="save">SAVE</button>
-    <button id="load">LOAD</button>
+  <div id="status">ONLINE</div>
+</div>
+
+<!-- ======================= TAB 1: DRUM ======================= -->
+<div class="page active" id="tab-drum">
+
+  <div class="panel">
+    <h2>TRANSPORT</h2>
+    <div class="row">
+      <button class="play" id="play">PLAY</button>
+      <span class="lbl">BPM</span><input type="range" id="bpm" min="60" max="200" value="120"><span class="val" id="bpmv">120</span>
+      <span class="lbl">SWNG</span><input type="range" id="swing" min="0" max="75" value="0"><span class="val" id="swingv">0%</span>
+      <span class="lbl">DRV</span><input type="range" id="drive" min="0" max="100" value="0"><span class="val" id="drivev">0</span>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <span class="lbl">PAT</span>
+      <div class="pats" id="pats"></div>
+      <button id="clr">CLEAR</button>
+      <button id="save">SAVE</button>
+      <button id="load">LOAD</button>
+    </div>
+    <div id="msg"></div>
   </div>
-  <div id="msg"></div>
+
+  <div class="panel">
+    <h2>GRID — click toggles · right-click accent · ▶ test pad</h2>
+    <div class="grid" id="grid"></div>
+  </div>
+
+  <div class="panel">
+    <h2>PART — <span id="part-name">BD</span> <select id="eng"><option value="0">model</option><option value="1">sample</option></select> <input type="file" id="smp" accept=".wav,.raw,audio/*" style="display:none"><button id="upl" class="mini-btn">UPLOAD</button></h2>
+    <div class="sliders" id="psliders"></div>
+    <h2 style="margin-top:10px">CHANNEL STRIP</h2>
+    <div class="sliders" id="strip"></div>
+  </div>
+
+  <div class="panel">
+    <h2>SEND FX — 3 serial slots, wet-only</h2>
+    <div id="fx"></div>
+  </div>
 </div>
 
-<div class="panel">
-  <h2>GRID — click toggles · right-click accent · ▶ test pad</h2>
-  <div class="grid" id="grid"></div>
+<!-- ======================= TAB 2: PRESETS ======================= -->
+<div class="page" id="tab-presets">
+  <div class="panel" style="margin-bottom:10px">
+    <h2>SNAPSHOT — kit + patterns + sample payloads</h2>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input id="pl-name" class="winput" type="text" placeholder="preset name" maxlength="20" style="flex:1">
+      <button id="pl-save" class="btn-toxic">SAVE CURRENT</button>
+    </div>
+    <p id="pl-msg" style="font:11px monospace;color:var(--chrome);margin-top:6px"></p>
+  </div>
+  <div class="shelves">
+    <div class="shelf">
+      <div class="shelf-hdr"><span>PRESETS</span><span id="pl-count">0</span></div>
+      <div class="shelf-list" id="pl-list"></div>
+    </div>
+  </div>
 </div>
 
-<div class="panel">
-  <h2>PART — <span id="part-name">BD</span> <select id="eng"><option value="0">model</option><option value="1">sample</option></select> <input type="file" id="smp" accept=".wav,.raw,audio/*" style="display:none"><button id="upl">UPLOAD</button></h2>
-  <div class="sliders" id="psliders"></div>
-  <h2 style="margin-top:10px">CHANNEL STRIP</h2>
-  <div class="sliders" id="strip"></div>
+<!-- ======================= TAB 3: SETTINGS ======================= -->
+<div class="page" id="tab-settings">
+  <div class="matrix-box" style="max-width:520px;margin:0 auto">
+    <div class="tabs" id="settings-subtabs" style="margin-bottom:12px">
+      <button class="active" data-sub="net">WI-FI NETWORK</button>
+      <button data-sub="usb">USB SETTINGS</button>
+      <button data-sub="fw">FIRMWARE UPDATE</button>
+    </div>
+
+    <div class="subpage" id="sub-net">
+      <div class="sec-hdr">WI-FI NETWORK & CAPTIVE PORTAL</div>
+      <div class="grp">
+        <div class="grp-title"><span>CURRENT NETWORK STATUS</span></div>
+        <p style="font:11px monospace;color:var(--chrome);margin-bottom:4px">SoftAP (Always Active): <strong style="color:var(--toxic)">rinsynth-drum</strong> → <strong style="color:var(--gold)">http://192.168.71.1</strong> · <strong style="color:var(--gold)">http://rustinsynth.local</strong></p>
+        <p style="font:11px monospace;color:var(--chrome)">Station (Home Wi-Fi): <strong id="w-status" style="color:var(--gold)">checking...</strong></p>
+      </div>
+      <div class="grp">
+        <div class="grp-title"><span>JOIN EXTERNAL WI-FI (AP + STA MIXED MODE)</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px;margin-top:6px">
+          <input id="w-ssid" class="winput" type="text" placeholder="Wi-Fi SSID (leave blank for SoftAP-only)">
+          <input id="w-pass" class="winput" type="password" placeholder="Wi-Fi Password">
+          <div style="display:flex;gap:8px">
+            <button id="w-save" class="btn-toxic" style="flex:1">CONNECT &amp; SAVE TO NVS</button>
+            <button id="w-refresh" class="btn-plain">REFRESH IP</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="subpage" id="sub-usb" style="display:none">
+      <div class="sec-hdr">USB OTG PORT ROLE</div>
+      <div class="grp">
+        <div class="grp-title"><span>USB OTG ROLE (REBOOTS)</span></div>
+        <p style="font:11px monospace;color:var(--chrome);margin-bottom:6px">
+          <strong>HOST</strong> — plug MIDI keyboards/controllers into the drum ·
+          <strong>DEVICE</strong> — the drum appears to a computer as class-compliant MIDI.
+        </p>
+        <div style="display:flex;gap:8px">
+          <select id="usb-role" class="winput" style="flex:1">
+            <option value="host">HOST — USB keyboard/controller in</option>
+            <option value="device">DEVICE — USB-MIDI to computer</option>
+          </select>
+          <button id="usb-apply" class="btn-plain">APPLY &amp; REBOOT</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="subpage" id="sub-fw" style="display:none">
+      <div class="sec-hdr">OVER-THE-AIR FIRMWARE UPDATE</div>
+      <div class="grp">
+        <div class="grp-title"><span>FIRMWARE UPDATE (OTA)</span></div>
+        <p style="font:11px monospace;color:var(--chrome);margin-bottom:6px">
+          Upload <strong>rinsynth-drum-esp32.bin</strong>. Audio mutes during the transfer;
+          the new image boots only after verification, and auto-reverts if it fails.
+          Slot: <strong id="ota-slot" style="color:var(--gold)">?</strong>
+        </p>
+        <div style="display:flex;gap:8px;align-items:center">
+          <input id="ota-file" class="winput" type="file" accept=".bin" style="flex:1">
+          <button id="ota-upload" class="btn-plain">UPLOAD</button>
+          <button id="ota-reboot" class="btn-toxic" style="flex:1;display:none">REBOOT INTO UPDATE</button>
+        </div>
+        <div style="background:#14100c;border:1px solid var(--steel-med);height:10px;margin-top:8px;display:none" id="ota-barbox">
+          <div id="ota-bar" style="background:var(--toxic);height:100%;width:0%"></div>
+        </div>
+        <p id="ota-msg" style="font:11px monospace;color:var(--chrome);margin-top:6px"></p>
+      </div>
+    </div>
+  </div>
 </div>
 
-<div class="panel">
-  <h2>SEND FX — 3 serial slots, wet-only</h2>
-  <div id="fx"></div>
-</div>
-
+<script>
+window.SHELL = { device: 'DRUM', ap: 'rinsynth-drum', fw: 'rinsynth-drum-esp32.bin', presets: true };
+</script>
+<script src="/shell.js"></script>
 <script>
 const PARTS = ["BD","SD","LT","MT","HT","CH","OH","CY","RD","CP","RS","CB"];
 const PPARAMS = [["tune","TUNE"],["decay","DECAY"],["tone","TONE"],["level","LEVEL"],["pan","PAN"],["send","SEND"]];
 const FXKINDS = ["off","delay","reverb","dist","fuzz","crush","fold","chorus"];
-// Channel strip controls in display order; `opts` → <select> sending the
-// index, otherwise a 0..1 slider. g.strip[p] mirrors [fmode,fcut,fres,
-// dtype,drv,dmix] in PARAM ORDER below for restore.
 const STRIP = [
   {k:'fmode', label:'FLT', opts:['off','lp','hp','bp','nt']},
   {k:'fcut',  label:'CUT', def:100},
@@ -185,7 +275,7 @@ for (let i = 0; i < 8; i++) {
   pats.appendChild(b);
 }
 document.getElementById('clr').onclick = () => { cmd('k=clr'); setTimeout(fetchGrid, 300); };
-document.getElementById('save').onclick = () => { cmd('k=save'); msg('saved to NVS'); };
+document.getElementById('save').onclick = () => { cmd('k=save'); msg('saved'); };
 document.getElementById('load').onclick = () => { cmd('k=load'); setTimeout(fetchGrid, 400); msg('loaded'); };
 function msg(t) { document.getElementById('msg').textContent = t; setTimeout(()=>document.getElementById('msg').textContent='', 2500); }
 
@@ -226,7 +316,6 @@ function selectPart(p) {
   document.querySelectorAll('.pname').forEach(n => n.classList.toggle('sel', +n.dataset.p === p));
   refreshStrip();
 }
-// Mirror → strip controls for the selected part.
 function refreshStrip() {
   if (!grid || !grid.strip || !grid.strip[curPart]) return;
   const st = grid.strip[curPart];
@@ -247,7 +336,7 @@ const psl = document.getElementById('psliders');
 for (const [k, label] of PPARAMS) {
   const g = document.createElement('div');
   g.className = 'sg';
-  g.innerHTML = `<span class="lbl">${label}</span><input type="range" min="0" max="100" value="${k==='level'?80:k==='pan'?50:50}" id="pp-${k}"><span class="val" id="pv-${k}"></span>`;
+  g.innerHTML = `<span class="lbl">${label}</span><input type="range" min="0" max="100" value="${k==='level'?80:50}" id="pp-${k}"><span class="val" id="pv-${k}"></span>`;
   psl.appendChild(g);
   const el = g.querySelector('input');
   el.oninput = () => { g.querySelector('.val').textContent = el.value; cmd(`k=pp&p=${curPart}&n=${k}&v=${el.value/100}`); };
@@ -280,7 +369,7 @@ smpInput.onchange = async () => {
   if (!f) return;
   const ac = new AudioContext();
   const ab = await ac.decodeAudioData(await f.arrayBuffer());
-  const ch = ab.getChannelData(0); // mono: first channel, resampled to 44.1k below
+  const ch = ab.getChannelData(0);
   const ratio = ab.sampleRate / 44100;
   const n = Math.min(Math.floor(ch.length / ratio), 66000);
   const pcm = new Int16Array(n);

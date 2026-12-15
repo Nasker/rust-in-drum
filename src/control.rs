@@ -77,6 +77,10 @@ pub enum SaveJob {
     SampleData(u8, Vec<f32>),
     /// Remove the slot file for an empty sample bank entry.
     ClearSample(u8),
+    /// Named preset pak → `/spiffs/prs_<name>.pak`.
+    PresetWrite(String, Vec<u8>),
+    /// Delete a named preset file.
+    PresetDelete(String),
 }
 
 static SAVE_JOBS: Mutex<Vec<SaveJob>> = Mutex::new(Vec::new());
@@ -93,6 +97,21 @@ pub fn take_save_jobs() -> Vec<SaveJob> {
         .lock()
         .map(|mut q| q.drain(..).collect())
         .unwrap_or_default()
+}
+
+/// Named-preset ops staged by `GET /dpreset` for the audio task:
+/// (op, name) — 1=save snapshot, 2=load into the engine. `del` goes
+/// straight to the save worker (`PresetDelete`) since nothing is live.
+static PRESET_REQ: Mutex<Option<(u8, String)>> = Mutex::new(None);
+
+pub fn push_preset_op(op: u8, name: String) {
+    if let Ok(mut g) = PRESET_REQ.lock() {
+        *g = Some((op, name));
+    }
+}
+
+pub fn take_preset_op() -> Option<(u8, String)> {
+    PRESET_REQ.lock().ok().and_then(|mut g| g.take())
 }
 
 /// Pattern-bank mirror for `GET /grid`: the audio task owns the sequencer,
