@@ -60,9 +60,24 @@ const PATS_BLOB_LEN: usize = rinsynth_drum::PATTERN_COUNT * rinsynth_drum::PART_
 /// Write via temp+rename so a reboot mid-write can't leave a torn blob.
 /// Filesystem outcome → `nvs_err` atomics (`0` = never attempted):
 /// `(op<<24)|detail` — op 1=read-ok 2=read-err 3=short(len) 4=write-ok 5=write-err.
+///
+/// Runs ONLY on the Core-0 save worker: `write_all` is a synchronous
+/// flash-program burst that suspends the shared flash+PSRAM bus, so
+/// chunks are written 1 KB at a time with a yield between — each suspend
+/// stays well under the 5.8 ms render deadline.
 fn blob_write(path: &str, blob: &[u8]) -> bool {
+    use std::io::Write;
     let tmp = format!("{path}.tmp");
-    match std::fs::write(&tmp, blob).and_then(|()| std::fs::rename(&tmp, path)) {
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        for chunk in blob.chunks(256) {
+            f.write_all(chunk)?;
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        f.flush()?;
+        std::fs::rename(&tmp, path)
+    })();
+    match res {
         Ok(()) => {
             control::set_nvs_err(true, 4 << 24);
             true
@@ -101,9 +116,7 @@ fn patterns_save(e: &DrumEngine) {
     }
     blob.extend_from_slice(&e.seq.bpm().to_le_bytes());
     blob.extend_from_slice(&e.seq.swing().to_le_bytes());
-    if blob_write("/spiffs/pats.bin", &blob) {
-        info!("drum: patterns saved ({})", blob.len());
-    }
+    app::queue_save(app::SaveJob::Blob("/spiffs/pats.bin", blob));
 }
 
 fn patterns_load(e: &mut DrumEngine) -> bool {
@@ -179,9 +192,7 @@ fn kit_save(e: &DrumEngine) {
         blob.push(fx_kind_u8(e.fx_kind(s)));
     }
     blob.extend_from_slice(&e.drive().to_le_bytes());
-    if blob_write("/spiffs/kit.bin", &blob) {
-        info!("drum: kit saved ({})", blob.len());
-    }
+    app::queue_save(app::SaveJob::Blob("/spiffs/kit.bin", blob));
 }
 
 fn kit_load(e: &mut DrumEngine) -> bool {
@@ -221,44 +232,37 @@ fn kit_load(e: &mut DrumEngine) -> bool {
     true
 }
 
-/// Sample slots → `/spiffs/p{N}.s16` (s16le mono). Save rewrites present
-/// slots and removes files for emptied ones; runs on the audio task on a
-/// deliberate `save` — a full-bank write stalls render briefly, which is
-/// the honest trade for durability (XIP pause during flash writes).
+/// Sample slots → `/spiffs/p{N}.s16` (s16le mono). Save queues one job per
+/// slot — only the f32→Vec snapshot copy runs on the render task; the
+/// worker converts and writes with bus pacing.
 fn samples_save(e: &DrumEngine) {
     for p in 0..rinsynth_drum::PART_COUNT {
-        let path = format!("/spiffs/p{p}.s16");
-        let data = e.sample_data(Part::from_index(p).unwrap());
+        let part = Part::from_index(p).unwrap();
+        let data = e.sample_data(part);
         if data.is_empty() {
-            let _ = std::fs::remove_file(&path);
-            continue;
-        }
-        let mut raw = Vec::with_capacity(data.len() * 2);
-        for s in data {
-            raw.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
-        }
-        match std::fs::write(&path, &raw) {
-            Ok(()) => info!("drum: sample p{} saved ({} frames)", p, data.len()),
-            Err(er) => log::error!("drum: sample p{} save failed: {er}", p),
+            app::queue_save(app::SaveJob::ClearSample(p as u8));
+        } else {
+            app::queue_save(app::SaveJob::SampleData(p as u8, data.to_vec()));
         }
     }
 }
 
-fn samples_load(e: &mut DrumEngine) {
-    for p in 0..rinsynth_drum::PART_COUNT {
-        let part = Part::from_index(p).unwrap();
-        if let Ok(raw) = std::fs::read(format!("/spiffs/p{p}.s16")) {
-            let data: Vec<f32> = raw
-                .chunks_exact(2)
-                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-                .collect();
-            e.load_sample(part, &data);
-            info!("drum: sample p{} restored ({} frames)", p, data.len());
-        }
-        // Kit said "sample" but no payload survived → don't leave a mute part.
-        if e.engine(part) == rinsynth_drum::EngineKind::Sample && !e.has_sample(part) {
-            e.set_engine(part, rinsynth_drum::EngineKind::Model);
-        }
+/// One slot's restore — the boot/k=load path calls this once per block so
+/// big slot reads + PSRAM installs spread across ~12 render blocks instead
+/// of landing as one long stall right as the groove starts.
+fn samples_load_one(e: &mut DrumEngine, p: usize) {
+    let part = Part::from_index(p).unwrap();
+    if let Ok(raw) = std::fs::read(format!("/spiffs/p{p}.s16")) {
+        let data: Vec<f32> = raw
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+        e.load_sample(part, &data);
+        info!("drum: sample p{} restored ({} frames)", p, data.len());
+    }
+    // Kit said "sample" but no payload survived → don't leave a mute part.
+    if e.engine(part) == rinsynth_drum::EngineKind::Sample && !e.has_sample(part) {
+        e.set_engine(part, rinsynth_drum::EngineKind::Model);
     }
 }
 
@@ -348,9 +352,64 @@ fn publish_grid(e: &DrumEngine) {
     app::publish_grid(j);
 }
 
+/// Core-0 save worker — absorbs flash-program bus stalls so render never
+/// does. Polls the job queue; file payloads go through `blob_write`'s
+/// 1 KB-chunked temp+rename.
+extern "C" fn save_worker_trampoline(_: *mut core::ffi::c_void) {
+    save_worker();
+    unsafe { vTaskDelete(core::ptr::null_mut()) }
+}
+
+fn save_worker() {
+    loop {
+        for job in app::take_save_jobs() {
+            match job {
+                app::SaveJob::Blob(path, blob) => {
+                    if blob_write(path, &blob) {
+                        info!("drum: {path} saved ({})", blob.len());
+                    }
+                }
+                app::SaveJob::Sample(part, raw) => {
+                    let path = format!("/spiffs/p{part}.s16");
+                    if blob_write(&path, &raw) {
+                        info!("drum: sample p{} saved ({} frames)", part, raw.len() / 2);
+                    }
+                }
+                app::SaveJob::SampleData(part, data) => {
+                    let mut raw = Vec::with_capacity(data.len() * 2);
+                    for s in &data {
+                        raw.extend_from_slice(
+                            &((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes(),
+                        );
+                    }
+                    let path = format!("/spiffs/p{part}.s16");
+                    if blob_write(&path, &raw) {
+                        info!("drum: sample p{} saved ({} frames)", part, data.len());
+                    }
+                }
+                app::SaveJob::ClearSample(part) => {
+                    let _ = std::fs::remove_file(format!("/spiffs/p{part}.s16"));
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 fn run(mut tx: I2sDriver<'static, I2sTx>) {
     // Channel starts READY — writes stall until the DMA clock runs.
     tx.tx_enable().expect("tx_enable");
+    unsafe {
+        esp_idf_hal::task::create(
+            save_worker_trampoline,
+            c"drum-save",
+            12 * 1024,
+            core::ptr::null_mut(),
+            4,
+            Some(esp_idf_hal::cpu::Core::Core0),
+        )
+        .expect("create save worker");
+    }
     let mut events = control::event_receiver().expect("event receiver");
     let mut rt = control::rt_receiver().expect("rt receiver");
     let mut cmds = app::command_consumer().expect("drum command receiver");
@@ -362,6 +421,9 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
     starter_pattern(&mut engine);
     info!("drum: starter pattern written");
     let mut pats_loaded = false;
+    // Chunked sample restore: after kit/pats land, one slot per block so
+    // the file reads + PSRAM installs don't stall the demo groove.
+    let mut restore_part: Option<u8> = None;
     publish_grid(&engine);
     // Boot demo: play the first pattern ~30 s or until live input.
     engine.seq.transport(Transport::Start);
@@ -456,7 +518,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 DrumCommand::PatternsLoad => {
                     patterns_load(&mut engine);
                     kit_load(&mut engine);
-                    samples_load(&mut engine);
+                    restore_part = Some(0);
                 }
                 DrumCommand::FxKind { slot, kind } => {
                     engine.set_fx_kind(slot as usize, kind)
@@ -478,7 +540,12 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
             if kit_load(&mut engine) {
                 info!("drum: kit restored from /spiffs/kit.bin");
             }
-            samples_load(&mut engine);
+            restore_part = Some(0);
+            grid_dirty = true;
+        }
+        if let Some(p) = restore_part {
+            samples_load_one(&mut engine, p as usize);
+            restore_part = (p as usize + 1 < rinsynth_drum::PART_COUNT).then_some(p + 1);
             grid_dirty = true;
         }
 

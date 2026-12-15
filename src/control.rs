@@ -64,6 +64,37 @@ pub fn take_upload() -> Option<(u8, Vec<f32>)> {
     UPLOAD.lock().ok().and_then(|mut g| g.take())
 }
 
+/// Persistence jobs for the Core-0 save worker: the audio task only
+/// serializes/copies state and hands it off — flash programming suspends
+/// the shared flash+PSRAM bus, so writes must not run on the render task.
+/// The worker paces its own writes so each suspend stays under a block.
+pub enum SaveJob {
+    /// Small blob (kit.bin / pats.bin) → temp+rename.
+    Blob(&'static str, Vec<u8>),
+    /// Ready s16le payload (from POST /sample) → temp+rename.
+    Sample(u8, Vec<u8>),
+    /// f32 slot snapshot (from k=save bank sync) → convert + temp+rename.
+    SampleData(u8, Vec<f32>),
+    /// Remove the slot file for an empty sample bank entry.
+    ClearSample(u8),
+}
+
+static SAVE_JOBS: Mutex<Vec<SaveJob>> = Mutex::new(Vec::new());
+
+pub fn queue_save(job: SaveJob) {
+    if let Ok(mut q) = SAVE_JOBS.lock() {
+        q.push(job);
+    }
+}
+
+/// Drain all pending jobs (worker side). FIFO — last job for a path wins.
+pub fn take_save_jobs() -> Vec<SaveJob> {
+    SAVE_JOBS
+        .lock()
+        .map(|mut q| q.drain(..).collect())
+        .unwrap_or_default()
+}
+
 /// Pattern-bank mirror for `GET /grid`: the audio task owns the sequencer,
 /// so it publishes the current pattern's steps + transport state here for
 /// the web handler to serialize.

@@ -56,3 +56,8 @@ CONFIG_TINYUSB_TASK_AFFINITY=0x0
 # OTA: new images boot as "pending verify" — the app marks itself valid after
 # audio + Wi-Fi are healthy; a bad build auto-reverts on next reset.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Cap SPIFFS GC chain-length: a write that triggers garbage collection may
+# otherwise erase up to 10 blocks (~7ms of flash-bus suspension each) inside
+# one call. One block keeps a worst-case write near the 5.8ms audio deadline.
+CONFIG_SPIFFS_GC_MAX_RUNS=1
