@@ -42,6 +42,13 @@ fn sample_upload(uri: &str, body: &[u8]) -> (u16, String) {
     if body.len() < 4 || body.len() % 2 != 0 {
         return (400, "{\"err\":\"need s16le pcm\"}".into());
     }
+    // Persist verbatim — the body is already s16le in the file's format.
+    // Writing here keeps the flash stall off the audio task (httpd has no
+    // render deadline); kit_save on install persists the engine kind.
+    let raw = &body[..body.len().min(rinsynth_drum::MAX_SAMPLES * 2)];
+    if let Err(e) = std::fs::write(format!("/spiffs/p{part}.s16"), raw) {
+        log::error!("drum: sample p{} persist failed: {e}", part);
+    }
     let data: Vec<f32> = body
         .chunks_exact(2)
         .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)

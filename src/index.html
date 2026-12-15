@@ -238,6 +238,7 @@ function refreshStrip() {
   }
   const sEl = document.getElementById('pp-send');
   if (sEl && grid.send) { sEl.value = Math.round(grid.send[curPart] * 100); sEl.nextElementSibling.textContent = Math.round(grid.send[curPart] * 100); }
+  if (grid.eng) document.getElementById('eng').value = grid.eng[curPart];
 }
 selectPart(0);
 

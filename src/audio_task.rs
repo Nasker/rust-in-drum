@@ -48,10 +48,49 @@ extern "C" fn audio_task_trampoline(arg: *mut core::ffi::c_void) {
 }
 
 // ---------------------------------------------------------------------------
-// NVS persistence — namespace "drum", key "pats": 8×12×16 bytes + bpm + swing.
+// Persistence — kit + patterns + samples live in SPIFFS `/spiffs/*.bin`;
+// see `blob_write` for why NVS blobs were abandoned.
 // ---------------------------------------------------------------------------
 
 const PATS_BLOB_LEN: usize = rinsynth_drum::PATTERN_COUNT * rinsynth_drum::PART_COUNT * rinsynth_drum::STEPS;
+
+/// Kit/pattern blobs live in SPIFFS (`/spiffs/*.bin`), not NVS — NVS blob
+/// writes were observed to report success yet roll back to an older entry
+/// version across reboots on this unit, while file writes persist.
+/// Write via temp+rename so a reboot mid-write can't leave a torn blob.
+/// Filesystem outcome → `nvs_err` atomics (`0` = never attempted):
+/// `(op<<24)|detail` — op 1=read-ok 2=read-err 3=short(len) 4=write-ok 5=write-err.
+fn blob_write(path: &str, blob: &[u8]) -> bool {
+    let tmp = format!("{path}.tmp");
+    match std::fs::write(&tmp, blob).and_then(|()| std::fs::rename(&tmp, path)) {
+        Ok(()) => {
+            control::set_nvs_err(true, 4 << 24);
+            true
+        }
+        Err(e) => {
+            control::set_nvs_err(true, (5 << 24) | e.raw_os_error().unwrap_or(0) as u32);
+            log::error!("drum: {path} save failed: {e}");
+            false
+        }
+    }
+}
+
+fn blob_read(path: &str, min_len: usize) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(b) if b.len() >= min_len => {
+            control::set_nvs_err(false, 1 << 24);
+            Some(b)
+        }
+        Ok(b) => {
+            control::set_nvs_err(false, (3 << 24) | b.len() as u32);
+            None
+        }
+        Err(e) => {
+            control::set_nvs_err(false, (2 << 24) | e.raw_os_error().unwrap_or(0) as u32);
+            None
+        }
+    }
+}
 
 fn patterns_save(e: &DrumEngine) {
     let mut blob = Vec::with_capacity(PATS_BLOB_LEN + 8);
@@ -62,40 +101,16 @@ fn patterns_save(e: &DrumEngine) {
     }
     blob.extend_from_slice(&e.seq.bpm().to_le_bytes());
     blob.extend_from_slice(&e.seq.swing().to_le_bytes());
-    unsafe {
-        let mut h: nvs_handle_t = 0;
-        if nvs_open(c"drum".as_ptr(), nvs_open_mode_t_NVS_READWRITE, &mut h) != ESP_OK {
-            return;
-        }
-        let ok = nvs_set_blob(h, c"pats".as_ptr(), blob.as_ptr().cast(), blob.len())
-            == ESP_OK
-            && nvs_commit(h) == ESP_OK;
-        nvs_close(h);
-        info!("drum: patterns {} ({})", if ok { "saved" } else { "save failed" }, blob.len());
+    if blob_write("/spiffs/pats.bin", &blob) {
+        info!("drum: patterns saved ({})", blob.len());
     }
 }
 
 fn patterns_load(e: &mut DrumEngine) -> bool {
-    unsafe {
-        let mut h: nvs_handle_t = 0;
-        if nvs_open(c"drum".as_ptr(), nvs_open_mode_t_NVS_READONLY, &mut h) != ESP_OK {
-            return false;
-        }
-        let mut len = 0usize;
-        let mut blob = Vec::new();
-        if nvs_get_blob(h, c"pats".as_ptr(), core::ptr::null_mut(), &mut len) == ESP_OK
-            && len >= PATS_BLOB_LEN
-        {
-            blob.resize(len, 0u8);
-            if nvs_get_blob(h, c"pats".as_ptr(), blob.as_mut_ptr().cast(), &mut len) != ESP_OK {
-                nvs_close(h);
-                return false;
-            }
-        } else {
-            nvs_close(h);
-            return false;
-        }
-        nvs_close(h);
+    let Some(blob) = blob_read("/spiffs/pats.bin", PATS_BLOB_LEN) else {
+        return false;
+    };
+    {
         let mut off = 0usize;
         for pat in e.seq.patterns.iter_mut() {
             for row in pat.steps.iter_mut() {
@@ -111,6 +126,139 @@ fn patterns_load(e: &mut DrumEngine) -> bool {
             ));
         }
         true
+    }
+}
+
+/// Kit blob (`/spiffs/kit.bin`): engine+fmode+dtype per part, then the ten
+/// float params per part, then fx slot kinds + master drive. Layout is
+/// explicit-field — survives struct changes.
+const KIT_BLOB_LEN: usize = rinsynth_drum::PART_COUNT * 43 + 3 + 4;
+
+fn fx_kind_u8(k: rinsynth_drum::FxKind) -> u8 {
+    match k {
+        rinsynth_drum::FxKind::Delay => 1,
+        rinsynth_drum::FxKind::Reverb => 2,
+        rinsynth_drum::FxKind::Distortion => 3,
+        rinsynth_drum::FxKind::Fuzz => 4,
+        rinsynth_drum::FxKind::Crush => 5,
+        rinsynth_drum::FxKind::Fold => 6,
+        rinsynth_drum::FxKind::Chorus => 7,
+        rinsynth_drum::FxKind::Off => 0,
+    }
+}
+
+fn fx_kind_from_u8(v: u8) -> rinsynth_drum::FxKind {
+    match v {
+        1 => rinsynth_drum::FxKind::Delay,
+        2 => rinsynth_drum::FxKind::Reverb,
+        3 => rinsynth_drum::FxKind::Distortion,
+        4 => rinsynth_drum::FxKind::Fuzz,
+        5 => rinsynth_drum::FxKind::Crush,
+        6 => rinsynth_drum::FxKind::Fold,
+        7 => rinsynth_drum::FxKind::Chorus,
+        _ => rinsynth_drum::FxKind::Off,
+    }
+}
+
+fn kit_save(e: &DrumEngine) {
+    let mut blob = Vec::with_capacity(KIT_BLOB_LEN);
+    for p in 0..rinsynth_drum::PART_COUNT {
+        let part = Part::from_index(p).unwrap();
+        let pp = e.part_params(part);
+        blob.push((e.engine(part) == rinsynth_drum::EngineKind::Sample) as u8);
+        blob.push(pp.fmode);
+        blob.push(pp.dtype);
+        for v in [
+            pp.tune, pp.decay, pp.tone, pp.level, pp.pan, pp.send, pp.fcut, pp.fres, pp.drv,
+            pp.dmix,
+        ] {
+            blob.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for s in 0..3 {
+        blob.push(fx_kind_u8(e.fx_kind(s)));
+    }
+    blob.extend_from_slice(&e.drive().to_le_bytes());
+    if blob_write("/spiffs/kit.bin", &blob) {
+        info!("drum: kit saved ({})", blob.len());
+    }
+}
+
+fn kit_load(e: &mut DrumEngine) -> bool {
+    let Some(blob) = blob_read("/spiffs/kit.bin", KIT_BLOB_LEN) else {
+        return false;
+    };
+    let mut off = 0usize;
+    for p in 0..rinsynth_drum::PART_COUNT {
+        let part = Part::from_index(p).unwrap();
+        e.set_engine(
+            part,
+            if blob[off] > 0 {
+                rinsynth_drum::EngineKind::Sample
+            } else {
+                rinsynth_drum::EngineKind::Model
+            },
+        );
+        let fmode = blob[off + 1];
+        let dtype = blob[off + 2];
+        off += 3;
+        let floats = &blob[off..off + 40];
+        off += 40;
+        let f = |i: usize| f32::from_le_bytes(floats[i * 4..i * 4 + 4].try_into().unwrap());
+        let mut pp = e.part_params(part);
+        (pp.tune, pp.decay, pp.tone) = (f(0), f(1), f(2));
+        (pp.level, pp.pan, pp.send) = (f(3), f(4), f(5));
+        (pp.fcut, pp.fres, pp.drv, pp.dmix) = (f(6), f(7), f(8), f(9));
+        pp.fmode = fmode;
+        pp.dtype = dtype;
+        e.set_params(part, pp);
+    }
+    for s in 0..3 {
+        e.set_fx_kind(s, fx_kind_from_u8(blob[off]));
+        off += 1;
+    }
+    e.set_drive_raw(f32::from_le_bytes(blob[off..off + 4].try_into().unwrap()));
+    true
+}
+
+/// Sample slots → `/spiffs/p{N}.s16` (s16le mono). Save rewrites present
+/// slots and removes files for emptied ones; runs on the audio task on a
+/// deliberate `save` — a full-bank write stalls render briefly, which is
+/// the honest trade for durability (XIP pause during flash writes).
+fn samples_save(e: &DrumEngine) {
+    for p in 0..rinsynth_drum::PART_COUNT {
+        let path = format!("/spiffs/p{p}.s16");
+        let data = e.sample_data(Part::from_index(p).unwrap());
+        if data.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        let mut raw = Vec::with_capacity(data.len() * 2);
+        for s in data {
+            raw.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+        }
+        match std::fs::write(&path, &raw) {
+            Ok(()) => info!("drum: sample p{} saved ({} frames)", p, data.len()),
+            Err(er) => log::error!("drum: sample p{} save failed: {er}", p),
+        }
+    }
+}
+
+fn samples_load(e: &mut DrumEngine) {
+    for p in 0..rinsynth_drum::PART_COUNT {
+        let part = Part::from_index(p).unwrap();
+        if let Ok(raw) = std::fs::read(format!("/spiffs/p{p}.s16")) {
+            let data: Vec<f32> = raw
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+                .collect();
+            e.load_sample(part, &data);
+            info!("drum: sample p{} restored ({} frames)", p, data.len());
+        }
+        // Kit said "sample" but no payload survived → don't leave a mute part.
+        if e.engine(part) == rinsynth_drum::EngineKind::Sample && !e.has_sample(part) {
+            e.set_engine(part, rinsynth_drum::EngineKind::Model);
+        }
     }
 }
 
@@ -173,6 +321,17 @@ fn publish_grid(e: &DrumEngine) {
         }
         j.push_str(&format!("{}", e.part_params(Part::from_index(p).unwrap()).send));
     }
+    // Engine kind per part (0=model, 1=sample) — restores the UI select.
+    j.push_str("],\"eng\":[");
+    for p in 0..rinsynth_drum::PART_COUNT {
+        if p > 0 {
+            j.push(',');
+        }
+        j.push_str(&format!(
+            "{}",
+            (e.engine(Part::from_index(p).unwrap()) == rinsynth_drum::EngineKind::Sample) as u8
+        ));
+    }
     // Channel strip per part: [fmode, fcut, fres, dtype, drv, dmix].
     j.push_str("],\"strip\":[");
     for p in 0..rinsynth_drum::PART_COUNT {
@@ -197,9 +356,9 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
     let mut cmds = app::command_consumer().expect("drum command receiver");
     let mut engine = DrumEngine::new(SAMPLE_RATE);
 
-    // NVS pattern load is deferred until the web stack has initialized the
-    // NVS partition (web::start owns it — nvs_open before that races init).
-    // The starter groove plays meanwhile; saved patterns land on top.
+    // Persistence restore is deferred until the web stack has mounted SPIFFS
+    // (web::start owns it — a read before that races the mount). The starter
+    // groove plays meanwhile; saved patterns land on top.
     starter_pattern(&mut engine);
     info!("drum: starter pattern written");
     let mut pats_loaded = false;
@@ -246,6 +405,18 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
             }
         }
         control::set_loop_stage(3);
+        // Install staged uploads BEFORE draining commands: a `save` issued
+        // right after `POST /sample` must see the new sample/engine. The
+        // file itself was already written to SPIFFS by the httpd task.
+        if let Some((part, data)) = app::take_upload() {
+            if let Some(p) = Part::from_index(part as usize) {
+                engine.load_sample(p, &data);
+                engine.set_engine(p, rinsynth_drum::EngineKind::Sample);
+                info!("drum: part {} sample loaded ({} frames)", part, data.len());
+                kit_save(&engine);
+            }
+            grid_dirty = true;
+        }
         while let Some(cmd) = cmds.pop() {
             grid_dirty = true;
             match cmd {
@@ -277,9 +448,15 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                     engine.seq.pattern_idx = (i as usize) % rinsynth_drum::PATTERN_COUNT;
                 }
                 DrumCommand::PatternClear => engine.seq.clear_pattern(),
-                DrumCommand::PatternsSave => patterns_save(&engine),
+                DrumCommand::PatternsSave => {
+                    patterns_save(&engine);
+                    kit_save(&engine);
+                    samples_save(&engine);
+                }
                 DrumCommand::PatternsLoad => {
                     patterns_load(&mut engine);
+                    kit_load(&mut engine);
+                    samples_load(&mut engine);
                 }
                 DrumCommand::FxKind { slot, kind } => {
                     engine.set_fx_kind(slot as usize, kind)
@@ -294,16 +471,14 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
         if !pats_loaded && control::web_ready() {
             pats_loaded = true;
             if patterns_load(&mut engine) {
-                info!("drum: patterns loaded from NVS");
-                grid_dirty = true;
+                info!("drum: patterns loaded from /spiffs/pats.bin");
             }
-        }
-        if let Some((part, data)) = app::take_upload() {
-            if let Some(p) = Part::from_index(part as usize) {
-                engine.load_sample(p, &data);
-                engine.set_engine(p, rinsynth_drum::EngineKind::Sample);
-                info!("drum: part {} sample loaded ({} frames)", part, data.len());
+            // Kit + sample restores run unconditionally — a missing kit blob
+            // still leaves SPIFFS samples worth loading (and vice versa).
+            if kit_load(&mut engine) {
+                info!("drum: kit restored from /spiffs/kit.bin");
             }
+            samples_load(&mut engine);
             grid_dirty = true;
         }
 
