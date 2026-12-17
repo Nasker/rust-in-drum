@@ -19,6 +19,7 @@ static WEBAPP: WebApp = WebApp {
     sample_handler: Some(sample_upload),
     grid_handler: Some(grid_json),
     preset_handler: Some(dpreset),
+    logo_svg: Some(include_bytes!("logo.svg")),
 };
 
 /// Boot-time registration: page + command table + grid handler.
@@ -57,20 +58,7 @@ fn dpreset(uri: &str) -> String {
         }
         "save" | "load" | "del" => "{\"ok\":false,\"err\":\"missing name\"}".into(),
         _ => {
-            let mut names: Vec<String> = std::fs::read_dir("/spiffs")
-                .map(|rd| {
-                    rd.flatten()
-                        .filter_map(|e| {
-                            let n = e.file_name().to_string_lossy().to_string();
-                            n.strip_prefix("prs_")
-                                .and_then(|s| s.strip_suffix(".pak"))
-                                .map(|s| s.to_string())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.sort();
-            let list = names
+            let list = control::preset_names()
                 .iter()
                 .map(|n| format!("\"{n}\""))
                 .collect::<Vec<_>>()
@@ -202,6 +190,13 @@ fn cmd(q: &str) -> bool {
                 step: s,
                 vel: (v * 127.0).clamp(0.0, 127.0) as u8,
             });
+        }
+        "mute" => {
+            if let (Some(p), Some(v)) = (part(), v()) {
+                if (p as usize) < rinsynth_drum::PART_COUNT {
+                    send(DrumCommand::Mute { part: p, muted: v != 0.0 });
+                }
+            }
         }
         "clr" => send(DrumCommand::PatternClear),
         "save" => send(DrumCommand::PatternsSave),

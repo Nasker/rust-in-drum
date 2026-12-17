@@ -65,6 +65,17 @@ const PATS_BLOB_LEN: usize = rinsynth_drum::PATTERN_COUNT * rinsynth_drum::PART_
 /// flash-program burst that suspends the shared flash+PSRAM bus, so
 /// chunks are written 1 KB at a time with a yield between — each suspend
 /// stays well under the 5.8 ms render deadline.
+///
+/// Suspensions are unavoidable during write/erase (XIP code fetch AND PSRAM
+/// sample reads both stall for the whole op — a GC erase is ~6-40 ms), so
+/// writes are only made while the transport is STOPPED. Reads don't suspend
+/// the bus, so loads and the skip-identical compare run during playback.
+fn wait_for_transport() {
+    while app::transport_state().playing {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 fn blob_write(path: &str, blob: &[u8]) -> bool {
     use std::io::Write;
     // Identical blob already on flash → skip the write: a read costs no bus
@@ -78,8 +89,12 @@ fn blob_write(path: &str, blob: &[u8]) -> bool {
     let tmp = format!("{path}.tmp");
     let res = (|| -> std::io::Result<()> {
         {
+            wait_for_transport();
             let mut f = std::fs::File::create(&tmp)?;
             for chunk in blob.chunks(512) {
+                // Pause mid-file if the transport starts — the open handle
+                // simply waits while no flash ops are issued.
+                wait_for_transport();
                 f.write_all(chunk)?;
                 // Sleeps quantize to the 10 ms tick — this bounds suspend
                 // duty-cycle (~2 chunks/tick), not just chunk size.
@@ -89,6 +104,7 @@ fn blob_write(path: &str, blob: &[u8]) -> bool {
         }
         // SPIFFS_rename refuses an existing destination (ERR_CONFLICTING_NAME)
         // — remove it first. The no-file window is one VFS call.
+        wait_for_transport();
         let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp, path)
     })();
@@ -442,12 +458,14 @@ fn starter_pattern(e: &mut DrumEngine) {
 fn publish_grid(e: &DrumEngine) {
     let mut j = String::with_capacity(600);
     j.push_str(&format!(
-        "{{\"bpm\":{},\"swing\":{},\"play\":{},\"pat\":{},\"step\":{},\"steps\":[",
+        "{{\"bpm\":{},\"swing\":{},\"drive\":{},\"play\":{},\"pat\":{},\"step\":{},\"mute\":{},\"steps\":[",
         e.seq.bpm(),
         e.seq.swing(),
+        (e.drive() - 1.0) / 5.0,
         e.seq.playing() as u8,
         e.seq.pattern_idx,
         e.seq.step(),
+        e.seq.mute_mask(),
     ));
     for (p, row) in e.seq.patterns[e.seq.pattern_idx].steps.iter().enumerate() {
         if p > 0 {
@@ -535,7 +553,10 @@ fn save_worker() {
         }
     }
     loop {
+        // Writes/erases only while the transport is stopped — a flash op
+        // suspends the octal bus and freezes the render mid-block.
         for job in app::take_save_jobs() {
+            wait_for_transport();
             match job {
                 app::SaveJob::Blob(path, blob) => {
                     if blob_write(path, &blob) {
@@ -601,9 +622,9 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
     // Chunked sample restore: after kit/pats land, one slot per block so
     // the file reads + PSRAM installs don't stall the demo groove.
     let mut restore_part: Option<u8> = None;
-    publish_grid(&engine);
     // Boot demo: play the first pattern ~30 s or until live input.
     engine.seq.transport(Transport::Start);
+    publish_grid(&engine);
 
     let mut renderer = BlockRenderer::default();
     let mut blocks: u32 = 0;
@@ -618,6 +639,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
 
     loop {
         control::set_loop_stage(1);
+        let was_playing = engine.seq.playing();
         while let Some(ev) = events.pop() {
             match ev.kind {
                 SynthEventKind::NoteOn => {
@@ -696,6 +718,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 DrumCommand::Step { part, step, vel } => {
                     engine.seq.set_step(part as usize, step as usize, vel)
                 }
+                DrumCommand::Mute { part, muted } => engine.seq.set_muted(part as usize, muted),
                 DrumCommand::PatternSelect(i) => {
                     engine.seq.pattern_idx = (i as usize) % rinsynth_drum::PATTERN_COUNT;
                 }
@@ -768,6 +791,12 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
             status::notify(status::Event::Overload);
         }
         control::set_active_voices(engine.active_voices());
+        app::publish_transport(
+            engine.seq.bpm(),
+            engine.seq.playing(),
+            engine.seq.pattern_idx,
+            (engine.seq.step() + rinsynth_drum::STEPS - 1) % rinsynth_drum::STEPS,
+        );
 
         control::set_loop_stage(6);
         if tx.write(renderer.bytes(), 1000).is_err() {
@@ -777,7 +806,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
         control::set_render_blocks(blocks);
 
         control::set_loop_stage(7);
-        if grid_dirty {
+        if grid_dirty || was_playing != engine.seq.playing() {
             publish_grid(&engine);
             grid_dirty = false;
         }

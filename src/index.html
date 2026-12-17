@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
-<title>RUST IN SYNTH · DRUM</title>
+<title>RUST IN DRUM</title>
 <link rel="stylesheet" href="/shell.css">
 <style>
   :root {
@@ -56,30 +56,49 @@
   .row button.play.on { background: var(--teal); border-color: var(--teal); }
   .lbl { font: 10px monospace; color: var(--gold-dark); min-width: 34px; }
   .val { font: 10px monospace; color: var(--toxic-light); min-width: 36px; }
-  .grid { display: grid; grid-template-columns: 84px repeat(16, 1fr); gap: 3px; }
+  .grid-scroll { overflow-x: auto; }
+  .grid { display: grid; grid-template-columns: 116px repeat(16, 1fr); gap: 3px; min-width: 480px; user-select: none; }
   .grid .pname {
-    display: flex; align-items: center; justify-content: space-between;
-    font: 10px monospace; color: var(--chrome); padding: 0 4px; cursor: pointer;
+    display: flex; align-items: center; gap: 4px;
+    font: 10px monospace; color: var(--chrome); padding: 0 4px;
   }
   .grid .pname.sel { color: var(--toxic-light); }
-  .grid .pname .pad { cursor: pointer; color: var(--gold-dark); padding: 2px 6px; }
-  .grid .pname .pad:hover { color: var(--toxic); }
+  .grid .pname.muted .part-label { opacity: 0.55; }
+  .grid .pname button { font: inherit; color: inherit; cursor: pointer; }
+  .grid .part-label { flex: 1; border: 0; background: none; text-align: left; padding: 4px; }
+  .grid .pname .pad { border: 0; background: none; color: var(--gold-dark); padding: 4px 6px; }
+  .grid .pname .pad:hover, .grid .part-label:hover { color: var(--toxic-light); }
+  .grid .pname .mbtn {
+    width: 25px; height: 24px; border: 1px solid var(--toxic-dark); border-radius: 3px;
+    color: var(--toxic-light); background: var(--toxic-deep);
+  }
+  .grid .pname.muted .mbtn { color: var(--chrome); background: var(--grid-off); border-color: var(--panel-border); }
   .step {
     height: 30px; border: 1px solid var(--panel-border); border-radius: 2px;
     background: var(--grid-off); cursor: pointer;
+    touch-action: none;
   }
   .step.beat { background: var(--grid-beat); }
   .step.on { background: var(--grid-on); border-color: var(--toxic-light); }
   .step.acc { background: var(--grid-accent); }
   .step.head { outline: 2px solid var(--teal); }
-  .sliders { display: flex; gap: 14px; flex-wrap: wrap; }
-  .sg { display: flex; flex-direction: column; align-items: center; gap: 3px; }
-  .sg input { width: 90px; }
-  .pats { display: flex; gap: 4px; }
+  .step.muted { opacity: 0.30; }
+  .sliders { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 8px 10px; }
+  .sg { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 48px; }
+  .sg .lbl, .sg .val { text-align: center; }
+  .sg input[type="range"] { width: 135px; max-width: 100%; }
+  .sg select { width: 135px; max-width: 100%; }
+  .transport-main { flex: 1 1 510px; }
+  .transport-controls { flex: 1 1 405px; }
+  .transport-patterns { flex: 1 1 490px; }
+  .pats { display: flex; gap: 4px; flex-wrap: wrap; }
   .pats button { min-width: 30px; padding: 6px 0; }
   #msg { font: 10px monospace; color: var(--teal); min-height: 14px; }
   select { background: #2e3136; color: var(--chrome); border: 1px solid var(--panel-border); padding: 4px 6px; font: 12px monospace; }
-  .fxrow { display: flex; gap: 12px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+  #fx { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; }
+  #fx .grp { margin: 0; }
+  #fx .sg { flex-direction: row; justify-content: space-between; min-height: 26px; gap: 6px; }
+  @media (max-width: 360px) { #fx { grid-template-columns: minmax(0, 1fr); } }
 </style>
 </head>
 <body>
@@ -105,24 +124,28 @@
   <div class="panel">
     <h2>TRANSPORT</h2>
     <div class="row">
-      <button class="play" id="play">PLAY</button>
-      <span class="lbl">BPM</span><input type="range" id="bpm" min="60" max="200" value="120"><span class="val" id="bpmv">120</span>
-      <span class="lbl">SWNG</span><input type="range" id="swing" min="0" max="75" value="0"><span class="val" id="swingv">0%</span>
-      <span class="lbl">DRV</span><input type="range" id="drive" min="0" max="100" value="0"><span class="val" id="drivev">0</span>
-    </div>
-    <div class="row" style="margin-top:8px">
-      <span class="lbl">PAT</span>
-      <div class="pats" id="pats"></div>
-      <button id="clr">CLEAR</button>
-      <button id="save">SAVE</button>
-      <button id="load">LOAD</button>
+      <div class="row transport-main">
+        <button class="play" id="play">PLAY</button>
+        <div class="sliders transport-controls">
+          <div class="sg"><label class="lbl" for="bpm">BPM</label><input type="range" id="bpm" min="30" max="300" value="120"><span class="val" id="bpmv">120</span></div>
+          <div class="sg"><label class="lbl" for="swing">SWNG</label><input type="range" id="swing" min="0" max="75" value="0"><span class="val" id="swingv">0%</span></div>
+          <div class="sg"><label class="lbl" for="drive">DRV</label><input type="range" id="drive" min="0" max="100" value="0"><span class="val" id="drivev">0</span></div>
+        </div>
+      </div>
+      <div class="row transport-patterns">
+        <span class="lbl">PAT</span>
+        <div class="pats" id="pats"></div>
+        <button id="clr">CLEAR</button>
+        <button id="save">SAVE</button>
+        <button id="load">LOAD</button>
+      </div>
     </div>
     <div id="msg"></div>
   </div>
 
   <div class="panel">
-    <h2>GRID — click toggles · right-click accent · ▶ test pad</h2>
-    <div class="grid" id="grid"></div>
+    <h2>GRID — click/drag steps · right-click accent · ● row mute · ▶ pad</h2>
+    <div class="grid-scroll"><div class="grid" id="grid"></div></div>
   </div>
 
   <div class="panel">
@@ -234,6 +257,12 @@ window.SHELL = { device: 'DRUM', ap: 'rinsynth-drum', fw: 'rinsynth-drum-esp32.b
 const PARTS = ["BD","SD","LT","MT","HT","CH","OH","CY","RD","CP","RS","CB"];
 const PPARAMS = [["tune","TUNE"],["decay","DECAY"],["tone","TONE"],["level","LEVEL"],["pan","PAN"],["send","SEND"]];
 const FXKINDS = ["off","delay","reverb","dist","fuzz","crush","fold","chorus"];
+const DIST_FX_LABELS = ['DRIVE', 'MIX'];
+const FX_LABELS = {
+  off: ['P1', 'P2'], delay: ['TIME', 'FDBK'], reverb: ['ROOM', 'DAMP'],
+  dist: DIST_FX_LABELS, fuzz: DIST_FX_LABELS, crush: DIST_FX_LABELS, fold: DIST_FX_LABELS,
+  chorus: ['RATE', 'DEPTH'],
+};
 const STRIP = [
   {k:'fmode', label:'FLT', opts:['off','lp','hp','bp','nt']},
   {k:'fcut',  label:'CUT', def:100},
@@ -282,33 +311,83 @@ function msg(t) { document.getElementById('msg').textContent = t; setTimeout(()=
 // ---- grid ----
 const gridEl = document.getElementById('grid');
 const cells = [];
-for (let p = 0; p < 12; p++) {
+const partRows = [];
+let muteMask = 0, lastMuteAt = 0;
+// Step-paint gesture: the first cell hit decides the value (on→erase,
+// off→write; right button paints accents), every cell entered while the
+// pointer is down gets that same value — classic sequencer draw mode.
+let painting = false, paintVal = 0, paintPid = 0;
+function applyPaint(p, s) {
+  const cur = grid ? grid.steps[p][s] : 0;
+  if (cur === paintVal) return;
+  cmd(`k=step&p=${p}&s=${s}&v=${paintVal/127}`);
+  paint(cells[p][s], paintVal);
+  if (grid) grid.steps[p][s] = paintVal;
+}
+for (let p = 0; p < PARTS.length; p++) {
   const name = document.createElement('div');
   name.className = 'pname';
-  name.innerHTML = `<span>${PARTS[p]}</span><span class="pad">&#9654;</span>`;
-  name.querySelector('span').onclick = () => selectPart(p);
-  name.querySelector('.pad').onclick = e => { e.stopPropagation(); cmd(`k=hit&p=${p}&v=0.87`); };
+  name.innerHTML = `<button type="button" class="mbtn" aria-label="Mute ${PARTS[p]} sequencer" aria-pressed="false">●</button>
+    <button type="button" class="part-label">${PARTS[p]}</button>
+    <button type="button" class="pad" aria-label="Trigger ${PARTS[p]}">▶</button>`;
+  const mute = name.querySelector('.mbtn');
+  mute.onclick = () => {
+    lastMuteAt = Date.now();
+    setMuteMask(muteMask ^ (1 << p));
+    cmd(`k=mute&p=${p}&v=${(muteMask >> p) & 1}`);
+  };
+  name.querySelector('.part-label').onclick = () => selectPart(p);
+  name.querySelector('.pad').onclick = () => cmd(`k=hit&p=${p}&v=0.87`);
+  partRows.push({ name, mute });
   name.dataset.p = p;
   gridEl.appendChild(name);
   cells[p] = [];
   for (let s = 0; s < 16; s++) {
     const st = document.createElement('div');
     st.className = 'step' + (s % 4 === 0 ? ' beat' : '');
+    st.dataset.p = p;
+    st.dataset.s = s;
     st.oncontextmenu = e => e.preventDefault();
     st.onpointerdown = e => {
       e.preventDefault();
       const cur = grid ? grid.steps[p][s] : 0;
-      const v = e.button === 2 ? (cur ? 0 : 127) : (cur ? 0 : 90);
-      cmd(`k=step&p=${p}&s=${s}&v=${v/127}`);
-      paint(st, v);
-      if (grid) grid.steps[p][s] = v;
+      paintVal = e.button === 2 ? (cur ? 0 : 127) : (cur ? 0 : 90);
+      painting = true;
+      paintPid = e.pointerId;
+      applyPaint(p, s);
     };
     cells[p].push(st);
     gridEl.appendChild(st);
   }
 }
+// Sweep painting — elementFromPoint covers mouse drags and captured touch
+// pointers alike (moves still reach document through the capture element).
+document.addEventListener('pointermove', e => {
+  if (!painting || e.pointerId !== paintPid) return;
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  if (el && el.classList && el.classList.contains('step')) {
+    applyPaint(+el.dataset.p, +el.dataset.s);
+  }
+});
+['pointerup', 'pointercancel'].forEach(ev =>
+  document.addEventListener(ev, e => { if (e.pointerId === paintPid) painting = false; }));
+// Right-button drags release over another cell — don't pop a context menu.
+gridEl.addEventListener('contextmenu', e => e.preventDefault());
+function setMuteMask(mask) {
+  const changed = muteMask ^ mask;
+  muteMask = mask;
+  partRows.forEach(({ name, mute }, p) => {
+    if (!(changed & (1 << p))) return;
+    const muted = (mask & (1 << p)) !== 0;
+    name.classList.toggle('muted', muted);
+    mute.textContent = muted ? 'M' : '●';
+    mute.setAttribute('aria-pressed', String(muted));
+    cells[p].forEach(step => step.classList.toggle('muted', muted));
+  });
+}
 function paint(el, v) {
-  el.className = 'step' + (v === 0 ? '' : v > 110 ? ' acc' : ' on') + (el.classList.contains('head') ? ' head' : '');
+  el.classList.toggle('on', v > 0);
+  el.classList.toggle('acc', v > 110);
 }
 function selectPart(p) {
   curPart = p;
@@ -385,51 +464,80 @@ smpInput.onchange = async () => {
 
 // ---- send FX ----
 const fxEl = document.getElementById('fx');
+const fxCards = [];
+function setFxKind(card, kind) {
+  card.select.value = kind;
+  const labels = FX_LABELS[kind] || FX_LABELS.off;
+  card.params.forEach(({ label }, i) => { label.textContent = labels[i]; });
+}
 for (let s = 0; s < 3; s++) {
-  const row = document.createElement('div');
-  row.className = 'fxrow';
-  row.innerHTML = `<span class="lbl">FX${s+1}</span><select>${FXKINDS.map(k=>`<option>${k}</option>`).join('')}</select>`;
-  const sel = row.querySelector('select');
-  sel.onchange = () => cmd(`k=fx&s=${s}&n=${sel.value}`);
+  const group = document.createElement('div');
+  group.className = 'grp';
+  group.innerHTML = `<div class="grp-title"><label for="fx-kind-${s}">FX ${s+1}</label><select id="fx-kind-${s}">${FXKINDS.map(k=>`<option>${k}</option>`).join('')}</select></div>`;
+  const select = group.querySelector('select');
+  const card = { select, params: [] };
+  select.onchange = () => {
+    setFxKind(card, select.value);
+    cmd(`k=fx&s=${s}&n=${select.value}`);
+  };
   for (let i = 0; i < 2; i++) {
-    const inp = document.createElement('input');
-    inp.type = 'range'; inp.min = 0; inp.max = 100; inp.value = 40;
-    inp.oninput = () => cmd(`k=fxp&s=${s}&i=${i}&v=${inp.value/100}`);
-    row.appendChild(inp);
+    const fader = document.createElement('div');
+    fader.className = 'sg';
+    fader.innerHTML = `<label class="lbl" for="fxp-${s}-${i}"></label><input id="fxp-${s}-${i}" type="range" min="0" max="100" value="50"><span class="val">50</span>`;
+    const input = fader.querySelector('input'), value = fader.querySelector('.val');
+    input.oninput = () => {
+      value.textContent = input.value;
+      cmd(`k=fxp&s=${s}&i=${i}&v=${input.value/100}`);
+    };
+    card.params.push({ label: fader.querySelector('label'), input, value });
+    group.appendChild(fader);
   }
-  fxEl.appendChild(row);
+  setFxKind(card, 'off');
+  fxCards.push(card);
+  fxEl.appendChild(group);
 }
 
 // ---- state mirror ----
-let lastHead = -1;
 function fetchGrid() {
+  const requestedAt = Date.now();
   fetch('/grid').then(r => r.json()).then(g => {
+    if (!g.steps) return;
     grid = g;
+    if (g.mute !== undefined && requestedAt - lastMuteAt >= 200) setMuteMask(g.mute);
     if (Date.now() - lastCmdAt > 1500) {
       document.getElementById('bpm').value = Math.round(g.bpm);
       document.getElementById('bpmv').textContent = Math.round(g.bpm);
       document.getElementById('swing').value = Math.round(g.swing * 100);
       document.getElementById('swingv').textContent = Math.round(g.swing * 100) + '%';
+      if (g.drive !== undefined) {
+        const drive = Math.round(g.drive * 100);
+        document.getElementById('drive').value = drive;
+        document.getElementById('drivev').textContent = drive;
+      }
       if (g.pat !== curPat) {
         curPat = g.pat;
         [...pats.children].forEach((c,j)=>c.classList.toggle('lit', j===curPat));
       }
       refreshStrip();
-      if (g.fx) document.querySelectorAll('#fx select').forEach((s,i)=>{ if (g.fx[i]) s.value = g.fx[i]; });
-      if (g.fxp) document.querySelectorAll('#fx .fxrow').forEach((row,i)=>{
-        if (g.fxp[i]) row.querySelectorAll('input').forEach((inp,j)=>{
-          if (g.fxp[i][j] !== undefined) inp.value = Math.round(g.fxp[i][j] * 100);
+      fxCards.forEach((card, i) => {
+        if (g.fx?.[i]) setFxKind(card, g.fx[i]);
+        card.params.forEach(({ input, value }, j) => {
+          if (g.fxp?.[i]?.[j] === undefined) return;
+          const amount = Math.round(g.fxp[i][j] * 100);
+          input.value = amount;
+          value.textContent = amount;
         });
       });
     }
-    for (let p = 0; p < 12; p++)
-      for (let s = 0; s < 16; s++) paint(cells[p][s], g.steps[p][s]);
-    if (g.play !== playing) {
-      playing = g.play;
+    if (!painting) {
+      for (let p = 0; p < PARTS.length; p++)
+        for (let s = 0; s < 16; s++) paint(cells[p][s], g.steps[p][s]);
+    }
+    if (!!g.play !== playing) {
+      playing = !!g.play;
       playBtn.className = 'play' + (playing ? ' on' : '');
       playBtn.textContent = playing ? 'STOP' : 'PLAY';
     }
-    lastHead = g.step;
   }).catch(() => {});
 }
 setInterval(fetchGrid, 800);

@@ -1,8 +1,9 @@
 //! Drum firmware command ring — Core 0 (web/UI) → Core 1 (audio task).
 //! Same SPSC shape as the sibling firmwares' control layer.
 
-use rinsynth_drum::{EngineKind, FxKind, PartParam, Transport};
+use rinsynth_drum::{EngineKind, FxKind, PartParam, Transport, STEPS};
 use rinsynth_fw::control::queue::{Consumer, Queue};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 
 /// Block-boundary drum commands.
@@ -24,6 +25,7 @@ pub enum DrumCommand {
     Transport(Transport),
     /// Pattern edit (current pattern) + pattern select.
     Step { part: u8, step: u8, vel: u8 },
+    Mute { part: u8, muted: bool },
     PatternSelect(u8),
     PatternClear,
     /// Persist / recall the 8-pattern bank (NVS).
@@ -114,6 +116,48 @@ pub fn take_preset_op() -> Option<(u8, String)> {
     PRESET_REQ.lock().ok().and_then(|mut g| g.take())
 }
 
+pub fn preset_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir("/spiffs")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?.strip_prefix("prs_")?.strip_suffix(".pak")?;
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+pub struct TransportState {
+    pub bpm: f32,
+    pub playing: bool,
+    pub pattern: usize,
+    pub step: usize,
+}
+
+static BPM: AtomicU32 = AtomicU32::new(120.0_f32.to_bits());
+static PLAYHEAD: AtomicU32 = AtomicU32::new(0);
+
+pub fn publish_transport(bpm: f32, playing: bool, pattern: usize, step: usize) {
+    BPM.store(bpm.to_bits(), Ordering::Relaxed);
+    let cell = (pattern * STEPS + step) as u32;
+    PLAYHEAD.store((cell << 1) | u32::from(playing), Ordering::Relaxed);
+}
+
+pub fn transport_state() -> TransportState {
+    let head = PLAYHEAD.load(Ordering::Relaxed);
+    let cell = (head >> 1) as usize;
+    TransportState {
+        bpm: f32::from_bits(BPM.load(Ordering::Relaxed)),
+        playing: head & 1 != 0,
+        pattern: cell / STEPS,
+        step: cell % STEPS,
+    }
+}
+
 /// Pattern-bank mirror for `GET /grid`: the audio task owns the sequencer,
 /// so it publishes the current pattern's steps + transport state here for
 /// the web handler to serialize.
@@ -127,4 +171,19 @@ pub fn publish_grid(json: String) {
 
 pub fn grid_json() -> String {
     GRID.lock().map(|g| g.clone()).unwrap_or_else(|_| "{}".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_snapshot_round_trips_last_pattern_and_step() {
+        publish_transport(297.25, true, rinsynth_drum::PATTERN_COUNT - 1, STEPS - 1);
+        let state = transport_state();
+        assert_eq!(state.bpm, 297.25);
+        assert!(state.playing);
+        assert_eq!(state.pattern, rinsynth_drum::PATTERN_COUNT - 1);
+        assert_eq!(state.step, STEPS - 1);
+    }
 }
