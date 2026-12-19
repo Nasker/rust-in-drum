@@ -149,7 +149,7 @@
   </div>
 
   <div class="panel">
-    <h2>PART — <span id="part-name">BD</span> <select id="eng"><option value="0">model</option><option value="1">sample</option></select> <input type="file" id="smp" accept=".wav,.raw,audio/*" style="display:none"><button id="upl" class="mini-btn">UPLOAD</button></h2>
+    <h2>PART — <span id="part-name">BD</span> <select id="eng"><option value="0">model</option><option value="1">sample</option></select> <button id="upl" class="mini-btn">SAMPLE…</button></h2>
     <div class="sliders" id="psliders"></div>
     <h2 style="margin-top:10px">CHANNEL STRIP</h2>
     <div class="sliders" id="strip"></div>
@@ -253,6 +253,7 @@
 window.SHELL = { device: 'DRUM', ap: 'rinsynth-drum', fw: 'rinsynth-drum-esp32.bin', presets: true };
 </script>
 <script src="/shell.js"></script>
+<script src="/recorder.js"></script>
 <script>
 const PARTS = ["BD","SD","LT","MT","HT","CH","OH","CY","RD","CP","RS","CB"];
 const PPARAMS = [["tune","TUNE"],["decay","DECAY"],["tone","TONE"],["level","LEVEL"],["pan","PAN"],["send","SEND"]];
@@ -441,26 +442,16 @@ for (const c of STRIP) {
   }
   stripEl.appendChild(g);
 }
-const smpInput = document.getElementById('smp');
-document.getElementById('upl').onclick = () => smpInput.click();
-smpInput.onchange = async () => {
-  const f = smpInput.files[0];
-  if (!f) return;
-  const ac = new AudioContext();
-  const ab = await ac.decodeAudioData(await f.arrayBuffer());
-  const ch = ab.getChannelData(0);
-  const ratio = ab.sampleRate / 44100;
-  const n = Math.min(Math.floor(ch.length / ratio), 66000);
-  const pcm = new Int16Array(n);
-  for (let i = 0; i < n; i++) {
-    const s = ch[Math.floor(i * ratio)];
-    pcm[i] = Math.max(-32768, Math.min(32767, Math.round(s * 32767)));
-  }
-  const r = await fetch(`/sample?part=${curPart}`, {method:'POST', body: pcm.buffer});
-  const j = await r.json();
-  msg(j.ok ? `loaded ${j.frames} frames into ${PARTS[curPart]}` : `rejected: ${j.err||r.status}`);
-  smpInput.value = '';
-};
+document.getElementById('upl').onclick = () => RSRec.open({
+  uri: `/sample?part=${curPart}`,
+  title: `${PARTS[curPart]} — SAMPLE`,
+  maxSamples: 66000,
+  rate: 44100,
+  onDone: j => {
+    msg(j.ok ? `loaded ${j.frames} frames into ${PARTS[curPart]}` : `rejected: ${j.err||'err'}`);
+    if (j.ok) setTimeout(fetchGrid, 400);
+  },
+});
 
 // ---- send FX ----
 const fxEl = document.getElementById('fx');
