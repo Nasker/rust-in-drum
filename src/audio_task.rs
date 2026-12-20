@@ -595,6 +595,10 @@ fn save_worker() {
 }
 
 fn run(mut tx: I2sDriver<'static, I2sTx>) {
+    // First boot on a fresh chip formats the SPIFFS partition inside the
+    // mount call — ~30 s of bus-suspending erases. Hold silence until it
+    // returns; the timeout means a broken mount can never mute the box.
+    rinsynth_esp32_hw::web::wait_storage_ready(std::time::Duration::from_secs(60));
     // Channel starts READY — writes stall until the DMA clock runs.
     tx.tx_enable().expect("tx_enable");
     unsafe {
