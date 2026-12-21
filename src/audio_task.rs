@@ -63,8 +63,8 @@ const PATS_BLOB_LEN: usize = rinsynth_drum::PATTERN_COUNT * rinsynth_drum::PART_
 ///
 /// Runs ONLY on the Core-0 save worker: `write_all` is a synchronous
 /// flash-program burst that suspends the shared flash+PSRAM bus, so
-/// chunks are written 1 KB at a time with a yield between — each suspend
-/// stays well under the 5.8 ms render deadline.
+/// chunks are written 1 KB at a time with a yield between to limit each
+/// suspension.
 ///
 /// Suspensions are unavoidable during write/erase (XIP code fetch AND PSRAM
 /// sample reads both stall for the whole op — a GC erase is ~6-40 ms), so

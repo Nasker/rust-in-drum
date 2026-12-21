@@ -50,6 +50,8 @@ CONFIG_TINYUSB_MIDI_COUNT=1
 # Pin it to Core 0 alongside the USB host path.
 CONFIG_TINYUSB_TASK_AFFINITY_CPU0=y
 CONFIG_TINYUSB_TASK_AFFINITY=0x0
+# Match USB-Host priority 10 and preempt httpd priority 6 on Core 0.
+CONFIG_TINYUSB_TASK_PRIORITY=10
 
 # (partitions.csv in crate root is picked up automatically by esp-idf-sys)
 
@@ -59,5 +61,5 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # Cap SPIFFS GC chain-length: a write that triggers garbage collection may
 # otherwise erase up to 10 blocks (~7ms of flash-bus suspension each) inside
-# one call. One block keeps a worst-case write near the 5.8ms audio deadline.
+# one call. Limiting GC to one block bounds the flash-bus stall.
 CONFIG_SPIFFS_GC_MAX_RUNS=1

@@ -1,14 +1,11 @@
 //! ESP32-S3 drum firmware composition root — same hardware, same plumbing,
 //! rhythm brain. 808/909-style hybrid engine + internal step sequencer.
 
-use esp_idf_hal::i2s::config::{
-    Config, DataBitWidth, SlotMode, StdClkConfig, StdConfig, StdGpioConfig, StdSlotConfig,
-};
 use esp_idf_hal::i2s::I2sDriver;
 use esp_idf_hal::peripherals::Peripherals;
 use log::info;
 use rinsynth_esp32_hw::{ota, status, usb_device_midi, usb_midi, usb_role_store, web};
-use rinsynth_fw::{audio::SAMPLE_RATE, usb_role::UsbRole};
+use rinsynth_fw::usb_role::UsbRole;
 
 mod audio_task;
 mod ui;
@@ -63,12 +60,7 @@ fn main() -> anyhow::Result<()> {
         p.pins.gpio40,
     );
     // devboard: I2S BCK=21 DIN=0 MCLK=39 WS=45 | standard: BCK=6 DIN=5 MCLK=7 WS=4
-    let std_cfg = StdConfig::new(
-        Config::default(),
-        StdClkConfig::from_sample_rate_hz(SAMPLE_RATE),
-        StdSlotConfig::philips_slot_default(DataBitWidth::Bits16, SlotMode::Stereo),
-        StdGpioConfig::default(),
-    );
+    let std_cfg = rinsynth_esp32_hw::i2s_std_config();
     let modem = p.modem;
     #[cfg(feature = "devboard")]
     let tx = I2sDriver::new_std_tx(
