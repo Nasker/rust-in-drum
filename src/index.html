@@ -52,6 +52,8 @@
   }
   .row button:hover, .mini-btn:hover { border-color: var(--toxic-dark); color: var(--toxic-light); }
   .row button.lit { background: var(--toxic); border-color: var(--toxic-light); color: var(--toxic-ink); }
+  .mini-btn.lit, .syncbtn.lit { background: var(--teal); border-color: var(--teal); color: var(--toxic-ink); }
+  .syncbtn { padding: 3px 8px; margin-left: auto; }
   .row button.play { background: var(--toxic); color: var(--toxic-ink); min-width: 76px; }
   .row button.play.on { background: var(--teal); border-color: var(--teal); }
   .lbl { font: 10px monospace; color: var(--gold-dark); min-width: 34px; }
@@ -156,7 +158,7 @@
   </div>
 
   <div class="panel">
-    <h2>SEND FX — 3 serial slots, wet-only</h2>
+    <h2>SEND FX — wet-only · CHAIN <select id="fxchain"><option value="0">1›2›3</option><option value="1">rP</option><option value="2">1›2</option><option value="3">2›3</option></select></h2>
     <div id="fx"></div>
   </div>
 </div>
@@ -273,6 +275,7 @@ const STRIP = [
   {k:'dmix',  label:'MIX', def:100},
 ];
 const STRIP_JSON_IDX = {fmode:0, fcut:1, fres:2, dtype:3, drv:4, dmix:5};
+const PP_JSON_IDX = {tune:0, decay:1, tone:2, level:3, pan:4, send:5, fxdst:6};
 const stripEls = {};
 let ws = null, lastCmdAt = 0, curPart = 0, grid = null, playing = false;
 
@@ -397,32 +400,71 @@ function selectPart(p) {
   refreshStrip();
 }
 function refreshStrip() {
-  if (!grid || !grid.strip || !grid.strip[curPart]) return;
-  const st = grid.strip[curPart];
-  for (const c of STRIP) {
-    const v = st[STRIP_JSON_IDX[c.k]], el = stripEls[c.k];
-    if (!el) continue;
-    if (c.opts) el.value = Math.round(v);
-    else { el.value = Math.round(v * 100); el.nextElementSibling.textContent = Math.round(v * 100); }
+  if (!grid) return;
+  // Main levers — full mirror preferred, fall back to send-only mirrors
+  // served by older firmware.
+  const pp = grid.pp && grid.pp[curPart];
+  if (pp) {
+    for (const [k] of PPARAMS) {
+      const el = document.getElementById('pp-' + k);
+      if (!el) continue;
+      const v = Math.round(pp[PP_JSON_IDX[k]] * 100);
+      el.value = v;
+      el.nextElementSibling.textContent = v;
+    }
+  } else if (grid.send) {
+    const sEl = document.getElementById('pp-send');
+    if (sEl) { const v = Math.round(grid.send[curPart] * 100); sEl.value = v; sEl.nextElementSibling.textContent = v; }
   }
-  const sEl = document.getElementById('pp-send');
-  if (sEl && grid.send) { sEl.value = Math.round(grid.send[curPart] * 100); sEl.nextElementSibling.textContent = Math.round(grid.send[curPart] * 100); }
+  if (pp && pp[PP_JSON_IDX.fxdst] !== undefined) {
+    document.getElementById('fxdst').value = pp[PP_JSON_IDX.fxdst];
+  }
+  if (grid.strip && grid.strip[curPart]) {
+    const st = grid.strip[curPart];
+    for (const c of STRIP) {
+      const v = st[STRIP_JSON_IDX[c.k]], el = stripEls[c.k];
+      if (!el) continue;
+      if (c.opts) el.value = Math.round(v);
+      else { el.value = Math.round(v * 100); el.nextElementSibling.textContent = Math.round(v * 100); }
+    }
+  }
   if (grid.eng) document.getElementById('eng').value = grid.eng[curPart];
 }
-selectPart(0);
 
 // ---- part params ----
 const psl = document.getElementById('psliders');
 for (const [k, label] of PPARAMS) {
   const g = document.createElement('div');
   g.className = 'sg';
-  g.innerHTML = `<span class="lbl">${label}</span><input type="range" min="0" max="100" value="${k==='level'?80:50}" id="pp-${k}"><span class="val" id="pv-${k}"></span>`;
+  // The send lever's own destination select sits right above it.
+  const dst = k === 'send'
+    ? '<select id="fxdst" title="send FX destination"><option value="0">send→FX1</option><option value="1">send→FX2</option><option value="2">send→FX3</option></select>'
+    : '';
+  g.innerHTML = `${dst}<span class="lbl">${label}</span><input type="range" min="0" max="100" value="${k==='level'?80:50}" id="pp-${k}"><span class="val" id="pv-${k}"></span>`;
   psl.appendChild(g);
   const el = g.querySelector('input');
-  el.oninput = () => { g.querySelector('.val').textContent = el.value; cmd(`k=pp&p=${curPart}&n=${k}&v=${el.value/100}`); };
+  el.oninput = () => {
+    g.querySelector('.val').textContent = el.value;
+    // Optimistic mirror — keeps selectPart() from reading a stale /grid
+    // snapshot while the command is still in flight.
+    if (grid && grid.pp && grid.pp[curPart]) grid.pp[curPart][PP_JSON_IDX[k]] = el.value / 100;
+    if (k === 'send' && grid && grid.send) grid.send[curPart] = el.value / 100;
+    cmd(`k=pp&p=${curPart}&n=${k}&v=${el.value/100}`);
+  };
   g.querySelector('.val').textContent = el.value;
 }
-document.getElementById('eng').onchange = e => cmd(`k=eng&p=${curPart}&v=${e.target.value}`);
+document.getElementById('eng').onchange = e => {
+  if (grid && grid.eng) grid.eng[curPart] = +e.target.value;
+  cmd(`k=eng&p=${curPart}&v=${e.target.value}`);
+};
+document.getElementById('fxdst').onchange = e => {
+  if (grid && grid.pp && grid.pp[curPart]) grid.pp[curPart][PP_JSON_IDX.fxdst] = +e.target.value;
+  cmd(`k=pp&p=${curPart}&n=fxdst&v=${e.target.value}`);
+};
+document.getElementById('fxchain').onchange = e => {
+  if (grid) grid.fxc = +e.target.value;
+  cmd(`k=fxc&v=${e.target.value}`);
+};
 
 // ---- channel strip ----
 const stripEl = document.getElementById('strip');
@@ -432,16 +474,24 @@ for (const c of STRIP) {
   if (c.opts) {
     g.innerHTML = `<span class="lbl">${c.label}</span><select>${c.opts.map((o,i)=>`<option value="${i}">${o}</option>`).join('')}</select>`;
     const sel = g.querySelector('select');
-    sel.onchange = () => cmd(`k=pp&p=${curPart}&n=${c.k}&v=${sel.value}`);
+    sel.onchange = () => {
+      if (grid && grid.strip && grid.strip[curPart]) grid.strip[curPart][STRIP_JSON_IDX[c.k]] = +sel.value;
+      cmd(`k=pp&p=${curPart}&n=${c.k}&v=${sel.value}`);
+    };
     stripEls[c.k] = sel;
   } else {
     g.innerHTML = `<span class="lbl">${c.label}</span><input type="range" min="0" max="100" value="${c.def}"><span class="val">${c.def}</span>`;
     const el = g.querySelector('input');
-    el.oninput = () => { g.querySelector('.val').textContent = el.value; cmd(`k=pp&p=${curPart}&n=${c.k}&v=${el.value/100}`); };
+    el.oninput = () => {
+      g.querySelector('.val').textContent = el.value;
+      if (grid && grid.strip && grid.strip[curPart]) grid.strip[curPart][STRIP_JSON_IDX[c.k]] = el.value / 100;
+      cmd(`k=pp&p=${curPart}&n=${c.k}&v=${el.value/100}`);
+    };
     stripEls[c.k] = el;
   }
   stripEl.appendChild(g);
 }
+selectPart(0);
 document.getElementById('upl').onclick = () => RSRec.open({
   uri: `/sample?part=${curPart}`,
   title: `${PARTS[curPart]} — SAMPLE`,
@@ -460,13 +510,26 @@ function setFxKind(card, kind) {
   card.select.value = kind;
   const labels = FX_LABELS[kind] || FX_LABELS.off;
   card.params.forEach(({ label }, i) => { label.textContent = labels[i]; });
+  if (card.syncBtn) {
+    card.syncBtn.style.display = kind === 'delay' ? '' : 'none';
+    if (kind === 'delay' && card.syncBtn.classList.contains('lit')) {
+      card.params[0].label.textContent = 'DIV';
+    }
+  }
 }
 for (let s = 0; s < 3; s++) {
   const group = document.createElement('div');
   group.className = 'grp';
-  group.innerHTML = `<div class="grp-title"><label for="fx-kind-${s}">FX ${s+1}</label><select id="fx-kind-${s}">${FXKINDS.map(k=>`<option>${k}</option>`).join('')}</select></div>`;
+  group.innerHTML = `<div class="grp-title"><label for="fx-kind-${s}">FX ${s+1}</label><select id="fx-kind-${s}">${FXKINDS.map(k=>`<option>${k}</option>`).join('')}</select><button type="button" class="mini-btn syncbtn" style="display:none">SYNC</button></div>`;
   const select = group.querySelector('select');
-  const card = { select, params: [] };
+  const card = { select, params: [], syncBtn: group.querySelector('.syncbtn') };
+  card.syncBtn.onclick = () => {
+    const on = !card.syncBtn.classList.contains('lit');
+    card.syncBtn.classList.toggle('lit', on);
+    if (grid && grid.fxs) grid.fxs[s] = on ? 1 : 0;
+    card.params[0].label.textContent = on && select.value === 'delay' ? 'DIV' : 'TIME';
+    cmd(`k=fxs&s=${s}&v=${on ? 1 : 0}`);
+  };
   select.onchange = () => {
     setFxKind(card, select.value);
     cmd(`k=fx&s=${s}&n=${select.value}`);
@@ -493,39 +556,56 @@ function fetchGrid() {
   const requestedAt = Date.now();
   fetch('/grid').then(r => r.json()).then(g => {
     if (!g.steps) return;
-    grid = g;
-    if (g.mute !== undefined && requestedAt - lastMuteAt >= 200) setMuteMask(g.mute);
+    // A response that was already in flight when the last local command
+    // went out carries pre-edit values — keep the optimistic mirror and
+    // merge only live transport state; the next poll brings the truth.
+    if (!grid || requestedAt > lastCmdAt) {
+      grid = g;
+    } else {
+      grid.play = g.play; grid.step = g.step; grid.mute = g.mute;
+      grid.bpm = g.bpm; grid.ext = g.ext;
+    }
+    if (grid.mute !== undefined && requestedAt - lastMuteAt >= 200) setMuteMask(grid.mute);
+    if (grid.ext) {  // external MIDI clock owns the tempo — show it live
+      document.getElementById('bpm').value = Math.round(grid.bpm);
+      document.getElementById('bpmv').textContent = Math.round(grid.bpm) + ' EXT';
+    }
     if (Date.now() - lastCmdAt > 1500) {
-      document.getElementById('bpm').value = Math.round(g.bpm);
-      document.getElementById('bpmv').textContent = Math.round(g.bpm);
-      document.getElementById('swing').value = Math.round(g.swing * 100);
-      document.getElementById('swingv').textContent = Math.round(g.swing * 100) + '%';
-      if (g.drive !== undefined) {
-        const drive = Math.round(g.drive * 100);
+      document.getElementById('bpm').value = Math.round(grid.bpm);
+      document.getElementById('bpmv').textContent = Math.round(grid.bpm) + (grid.ext ? ' EXT' : '');
+      document.getElementById('swing').value = Math.round(grid.swing * 100);
+      document.getElementById('swingv').textContent = Math.round(grid.swing * 100) + '%';
+      if (grid.drive !== undefined) {
+        const drive = Math.round(grid.drive * 100);
         document.getElementById('drive').value = drive;
         document.getElementById('drivev').textContent = drive;
       }
-      if (g.pat !== curPat) {
-        curPat = g.pat;
+      if (grid.pat !== curPat) {
+        curPat = grid.pat;
         [...pats.children].forEach((c,j)=>c.classList.toggle('lit', j===curPat));
       }
+      if (grid.fxc !== undefined) document.getElementById('fxchain').value = grid.fxc;
       refreshStrip();
       fxCards.forEach((card, i) => {
-        if (g.fx?.[i]) setFxKind(card, g.fx[i]);
+        if (grid.fx?.[i]) setFxKind(card, grid.fx[i]);
         card.params.forEach(({ input, value }, j) => {
-          if (g.fxp?.[i]?.[j] === undefined) return;
-          const amount = Math.round(g.fxp[i][j] * 100);
+          if (grid.fxp?.[i]?.[j] === undefined) return;
+          const amount = Math.round(grid.fxp[i][j] * 100);
           input.value = amount;
           value.textContent = amount;
         });
+        if (grid.fxs?.[i] !== undefined) {
+          card.syncBtn.classList.toggle('lit', !!grid.fxs[i]);
+          if (grid.fxs[i] && card.select.value === 'delay') card.params[0].label.textContent = 'DIV';
+        }
       });
     }
     if (!painting) {
       for (let p = 0; p < PARTS.length; p++)
-        for (let s = 0; s < 16; s++) paint(cells[p][s], g.steps[p][s]);
+        for (let s = 0; s < 16; s++) paint(cells[p][s], grid.steps[p][s]);
     }
-    if (!!g.play !== playing) {
-      playing = !!g.play;
+    if (!!grid.play !== playing) {
+      playing = !!grid.play;
       playBtn.className = 'play' + (playing ? ' on' : '');
       playBtn.textContent = playing ? 'STOP' : 'PLAY';
     }

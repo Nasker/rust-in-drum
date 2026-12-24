@@ -6,13 +6,17 @@
 //! Boots into a demo groove so a fresh flash announces itself; the first
 //! live input or transport command takes over.
 
+use std::collections::VecDeque;
+
 use esp_idf_hal::i2s::{I2sDriver, I2sTx};
 use esp_idf_sys::*;
 use log::info;
-use rinsynth_drum::{DrumEngine, Part, Transport};
+use rinsynth_drum::{DrumEngine, EngineKind, FxChain, Part, Transport, MAX_SAMPLES, PART_COUNT};
 use rinsynth_esp32_hw::status;
-use rinsynth_drum_esp32::control::{self as app, DrumCommand};
-use rinsynth_fw::audio::{render::BlockRenderer, BLOCK_US, FRAMES, SAMPLE_RATE};
+use rinsynth_drum_esp32::control::{
+    self as app, DrumCommand, LoadedPreset, SaveJob, KIT_BLOB_LEN, PATS_BLOB_LEN, PRESET_MAGIC,
+};
+use rinsynth_fw::audio::{render::BlockRenderer, BLOCKS_PER_SEC, BLOCK_US, FRAMES, SAMPLE_RATE};
 use rinsynth_fw::control;
 use rinsynth_model::event::SynthEventKind;
 
@@ -52,8 +56,6 @@ extern "C" fn audio_task_trampoline(arg: *mut core::ffi::c_void) {
 // see `blob_write` for why NVS blobs were abandoned.
 // ---------------------------------------------------------------------------
 
-const PATS_BLOB_LEN: usize = rinsynth_drum::PATTERN_COUNT * rinsynth_drum::PART_COUNT * rinsynth_drum::STEPS;
-
 /// Kit/pattern blobs live in SPIFFS (`/spiffs/*.bin`), not NVS — NVS blob
 /// writes were observed to report success yet roll back to an older entry
 /// version across reboots on this unit, while file writes persist.
@@ -63,20 +65,23 @@ const PATS_BLOB_LEN: usize = rinsynth_drum::PATTERN_COUNT * rinsynth_drum::PART_
 ///
 /// Runs ONLY on the Core-0 save worker: `write_all` is a synchronous
 /// flash-program burst that suspends the shared flash+PSRAM bus, so
-/// chunks are written 1 KB at a time with a yield between to limit each
+/// chunks are written 512 bytes at a time with a yield between to limit each
 /// suspension.
 ///
 /// Suspensions are unavoidable during write/erase (XIP code fetch AND PSRAM
 /// sample reads both stall for the whole op — a GC erase is ~6-40 ms), so
-/// writes are only made while the transport is STOPPED. Reads don't suspend
-/// the bus, so loads and the skip-identical compare run during playback.
-fn wait_for_transport() {
-    while app::transport_state().playing {
+/// writes wait for stopped transport and two seconds without playing voices.
+fn wait_for_audio_idle(pending: &mut VecDeque<SaveJob>) {
+    loop {
+        service_worker_jobs(pending);
+        if !app::transport_state().playing && app::audio_quiet_blocks() >= BLOCKS_PER_SEC * 2 {
+            return;
+        }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
 
-fn blob_write(path: &str, blob: &[u8]) -> bool {
+fn blob_write(path: &str, blob: &[u8], pending: &mut VecDeque<SaveJob>) -> bool {
     use std::io::Write;
     // Identical blob already on flash → skip the write: a read costs no bus
     // suspend, while the write+rename costs programs and eventually an erase.
@@ -89,22 +94,21 @@ fn blob_write(path: &str, blob: &[u8]) -> bool {
     let tmp = format!("{path}.tmp");
     let res = (|| -> std::io::Result<()> {
         {
-            wait_for_transport();
+            wait_for_audio_idle(pending);
             let mut f = std::fs::File::create(&tmp)?;
             for chunk in blob.chunks(512) {
-                // Pause mid-file if the transport starts — the open handle
-                // simply waits while no flash ops are issued.
-                wait_for_transport();
+                wait_for_audio_idle(pending);
                 f.write_all(chunk)?;
                 // Sleeps quantize to the 10 ms tick — this bounds suspend
                 // duty-cycle (~2 chunks/tick), not just chunk size.
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
+            wait_for_audio_idle(pending);
             f.flush()?;
         }
         // SPIFFS_rename refuses an existing destination (ERR_CONFLICTING_NAME)
         // — remove it first. The no-file window is one VFS call.
-        wait_for_transport();
+        wait_for_audio_idle(pending);
         let _ = std::fs::remove_file(path);
         std::fs::rename(&tmp, path)
     })();
@@ -167,6 +171,7 @@ fn pats_apply(e: &mut DrumEngine, blob: &[u8]) -> bool {
         e.seq.set_swing(f32::from_le_bytes(
             blob[off + 4..off + 8].try_into().unwrap(),
         ));
+        e.set_fx_bpm(e.seq.bpm());
     }
     true
 }
@@ -185,8 +190,6 @@ fn patterns_load(e: &mut DrumEngine) -> bool {
 /// Kit blob (`/spiffs/kit.bin`): engine+fmode+dtype per part, then the ten
 /// float params per part, then fx slot kinds + master drive. Layout is
 /// explicit-field — survives struct changes.
-const KIT_BLOB_LEN: usize = rinsynth_drum::PART_COUNT * 43 + 3 + 4 + 24;
-
 fn fx_kind_u8(k: rinsynth_drum::FxKind) -> u8 {
     match k {
         rinsynth_drum::FxKind::Delay => 1,
@@ -237,6 +240,18 @@ fn kit_blob(e: &DrumEngine) -> Vec<u8> {
             blob.extend_from_slice(&e.fx_param(s, i).to_le_bytes());
         }
     }
+    for s in 0..3 {
+        blob.push(e.fx_sync(s) as u8);
+    }
+    for p in 0..rinsynth_drum::PART_COUNT {
+        blob.push(e.part_params(Part::from_index(p).unwrap()).fxdst);
+    }
+    blob.push(match e.fx_chain() {
+        FxChain::Serial => 0,
+        FxChain::Parallel => 1,
+        FxChain::Chain12 => 2,
+        FxChain::Chain23 => 3,
+    });
     blob
 }
 
@@ -286,6 +301,23 @@ fn kit_apply(e: &mut DrumEngine, blob: &[u8]) -> bool {
             }
         }
     }
+    if blob.len() >= off + 3 {
+        for s in 0..3 {
+            e.set_fx_sync(s, blob[off] != 0);
+            off += 1;
+        }
+    }
+    if blob.len() >= off + rinsynth_drum::PART_COUNT + 1 {
+        for p in 0..rinsynth_drum::PART_COUNT {
+            e.set_part_param(
+                Part::from_index(p).unwrap(),
+                rinsynth_drum::PartParam::FxDst,
+                blob[off] as f32,
+            );
+            off += 1;
+        }
+        e.set_fx_chain(FxChain::from_u8(blob[off]));
+    }
     true
 }
 
@@ -301,8 +333,7 @@ fn kit_load(e: &mut DrumEngine) -> bool {
 }
 
 /// Sample slots → `/spiffs/p{N}.s16` (s16le mono). Save queues one job per
-/// slot — only the f32→Vec snapshot copy runs on the render task; the
-/// worker converts and writes with bus pacing.
+/// slot. The worker encodes the PCM snapshot as little-endian and writes it.
 fn samples_save(e: &DrumEngine) {
     for p in 0..rinsynth_drum::PART_COUNT {
         let part = Part::from_index(p).unwrap();
@@ -319,18 +350,40 @@ fn samples_save(e: &DrumEngine) {
 /// big slot reads + PSRAM installs spread across ~12 render blocks instead
 /// of landing as one long stall right as the groove starts.
 fn samples_load_one(e: &mut DrumEngine, p: usize) {
+    fn read_sample(p: usize) -> std::io::Result<Vec<i16>> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(format!("/spiffs/p{p}.s16"))?;
+        let frames = (file.metadata()?.len() / 2).min(MAX_SAMPLES as u64) as usize;
+        let mut data = Vec::with_capacity(frames);
+        let mut bytes = [0; 512];
+        while data.len() < frames {
+            let len = ((frames - data.len()) * 2).min(bytes.len());
+            file.read_exact(&mut bytes[..len])?;
+            data.extend(
+                bytes[..len]
+                    .chunks_exact(2)
+                    .map(|c| i16::from_le_bytes([c[0], c[1]])),
+            );
+        }
+        Ok(data)
+    }
+
     let part = Part::from_index(p).unwrap();
-    if let Ok(raw) = std::fs::read(format!("/spiffs/p{p}.s16")) {
-        let data: Vec<f32> = raw
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-            .collect();
-        e.load_sample(part, &data);
-        info!("drum: sample p{} restored ({} frames)", p, data.len());
+    if let Ok(data) = read_sample(p) {
+        let frames = data.len();
+        install_sample(e, part, data);
+        info!("drum: sample p{} restored ({} frames)", p, frames);
     }
     // Kit said "sample" but no payload survived → don't leave a mute part.
-    if e.engine(part) == rinsynth_drum::EngineKind::Sample && !e.has_sample(part) {
-        e.set_engine(part, rinsynth_drum::EngineKind::Model);
+    if e.engine(part) == EngineKind::Sample && !e.has_sample(part) {
+        e.set_engine(part, EngineKind::Model);
+    }
+}
+
+fn install_sample(e: &mut DrumEngine, part: Part, data: Vec<i16>) {
+    let old = e.load_sample_i16(part, data);
+    if old.capacity() != 0 {
+        app::queue_save(SaveJob::DropSample(old));
     }
 }
 
@@ -338,18 +391,12 @@ fn samples_load_one(e: &mut DrumEngine, p: usize) {
 // `/spiffs/prs_<name>.pak`: "RDPK" ver1 + kit blob + pats blob + sample mask
 // + s16 payloads. One file per snapshot — save/delete/list stay trivial.
 
-const PRESET_MAGIC: &[u8; 4] = b"RDPK";
-
 fn preset_path(name: &str) -> String {
     format!("/spiffs/prs_{name}.pak")
 }
 
-fn f32_to_s16(data: &[f32]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(data.len() * 2);
-    for s in data {
-        raw.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
-    }
-    raw
+fn i16_to_s16(data: &[i16]) -> Vec<u8> {
+    data.iter().flat_map(|s| s.to_le_bytes()).collect()
 }
 
 fn preset_save(e: &DrumEngine, name: &str) {
@@ -362,7 +409,7 @@ fn preset_save(e: &DrumEngine, name: &str) {
         if !d.is_empty() {
             mask |= 1 << p;
             payload.extend_from_slice(&(d.len() as u32).to_le_bytes());
-            payload.extend_from_slice(&f32_to_s16(d));
+            payload.extend(d.iter().flat_map(|s| s.to_le_bytes()));
         }
     }
     let mut pak = Vec::with_capacity(11 + kit.len() + pats.len() + payload.len());
@@ -377,64 +424,26 @@ fn preset_save(e: &DrumEngine, name: &str) {
     app::queue_save(app::SaveJob::PresetWrite(name.to_string(), pak));
 }
 
-/// Load a preset pak straight into the engine (reads don't suspend the
-/// flash bus — only program/erase do), then queue live-file saves so the
-/// recalled snapshot also survives the next reboot.
-fn preset_load(e: &mut DrumEngine, name: &str) -> bool {
-    let Ok(pak) = std::fs::read(preset_path(name)) else {
-        return false;
-    };
-    let u32at = |o: usize| u32::from_le_bytes(pak[o..o + 4].try_into().unwrap());
-    if pak.len() < 11 || &pak[..4] != PRESET_MAGIC || pak[4] != 1 {
-        return false;
+fn apply_loaded_preset(e: &mut DrumEngine, loaded: LoadedPreset) {
+    if !kit_apply(e, &loaded.kit) || !pats_apply(e, &loaded.pats) {
+        return;
     }
-    let mut off = 5usize;
-    let kit_len = u32at(off) as usize;
-    off += 4;
-    if pak.len() < off + kit_len + 6 || !kit_apply(e, &pak[off..off + kit_len]) {
-        return false;
-    }
-    off += kit_len;
-    let pats_len = u32at(off) as usize;
-    off += 4;
-    if pak.len() < off + pats_len + 2 || !pats_apply(e, &pak[off..off + pats_len]) {
-        return false;
-    }
-    off += pats_len;
-    let mask = u16::from_le_bytes(pak[off..off + 2].try_into().unwrap());
-    off += 2;
-    for p in 0..rinsynth_drum::PART_COUNT {
-        if mask & (1 << p) == 0 {
-            continue;
-        }
-        if pak.len() < off + 4 {
-            return false;
-        }
-        let n = u32at(off) as usize;
-        off += 4;
-        if pak.len() < off + n * 2 {
-            return false;
-        }
-        let data: Vec<f32> = pak[off..off + n * 2]
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-            .collect();
-        off += n * 2;
+    let mut samples = loaded.samples.into_iter().peekable();
+    for p in 0..PART_COUNT {
         let part = Part::from_index(p).unwrap();
-        e.load_sample(part, &data);
-        e.set_engine(part, rinsynth_drum::EngineKind::Sample);
-    }
-    // Sample-engine parts without a payload → back to model, same fixup.
-    for p in 0..rinsynth_drum::PART_COUNT {
-        let part = Part::from_index(p).unwrap();
-        if e.engine(part) == rinsynth_drum::EngineKind::Sample && !e.has_sample(part) {
-            e.set_engine(part, rinsynth_drum::EngineKind::Model);
+        let data = if samples.peek().is_some_and(|(index, _)| *index as usize == p) {
+            samples.next().unwrap().1
+        } else {
+            Vec::new()
+        };
+        install_sample(e, part, data);
+        if e.engine(part) == EngineKind::Sample && !e.has_sample(part) {
+            e.set_engine(part, EngineKind::Model);
         }
     }
     kit_save(e);
     patterns_save(e);
     samples_save(e);
-    true
 }
 
 /// Starter groove for a fresh boot / empty bank: four-on-the-floor kick,
@@ -454,9 +463,10 @@ fn starter_pattern(e: &mut DrumEngine) {
     e.seq.set_step(Part::Sd as usize, 12, 100);
 }
 
-/// `/grid` mirror: current pattern + transport state.
+/// `/grid` mirror: current pattern + transport state + part/FX mirrors so
+/// the page can restore every control on load or part selection.
 fn publish_grid(e: &DrumEngine) {
-    let mut j = String::with_capacity(600);
+    let mut j = String::with_capacity(1200);
     j.push_str(&format!(
         "{{\"bpm\":{},\"swing\":{},\"drive\":{},\"play\":{},\"pat\":{},\"step\":{},\"mute\":{},\"steps\":[",
         e.seq.bpm(),
@@ -529,68 +539,115 @@ fn publish_grid(e: &DrumEngine) {
             pp.fmode, pp.fcut, pp.fres, pp.dtype, pp.drv, pp.dmix
         ));
     }
-    j.push_str("]}");
+    // Full part-param mirror: [tune, decay, tone, level, pan, send] — the
+    // main levers the UI re-syncs on every part selection.
+    j.push_str("],\"pp\":[");
+    for p in 0..rinsynth_drum::PART_COUNT {
+        if p > 0 {
+            j.push(',');
+        }
+        let pp = e.part_params(Part::from_index(p).unwrap());
+        j.push_str(&format!(
+            "[{},{},{},{},{},{},{}]",
+            pp.tune, pp.decay, pp.tone, pp.level, pp.pan, pp.send, pp.fxdst
+        ));
+    }
+    // Delay tempo-sync flags + external-clock status.
+    j.push_str("],\"fxs\":[");
+    for s in 0..3 {
+        if s > 0 {
+            j.push(',');
+        }
+        j.push(if e.fx_sync(s) { '1' } else { '0' });
+    }
+    j.push_str(&format!(
+        "],\"ext\":{},\"fxc\":{}}}",
+        e.seq.ext_sync() as u8,
+        e.fx_chain() as u8
+    ));
     app::publish_grid(j);
 }
 
-/// Core-0 save worker — absorbs flash-program bus stalls so render never
-/// does. Polls the job queue; file payloads go through `blob_write`'s
-/// 1 KB-chunked temp+rename.
+/// Core-0 worker for PCM reclamation and paced SPIFFS persistence.
 extern "C" fn save_worker_trampoline(_: *mut core::ffi::c_void) {
     save_worker();
     unsafe { vTaskDelete(core::ptr::null_mut()) }
 }
 
+fn service_worker_jobs(pending: &mut VecDeque<SaveJob>) {
+    drop(app::take_sample_drops());
+    for job in app::take_save_jobs() {
+        match job {
+            SaveJob::DropSample(data) => drop(data),
+            SaveJob::PresetLoad(name) => {
+                let loaded = std::fs::read(preset_path(&name))
+                    .ok()
+                    .and_then(|pak| LoadedPreset::decode(&pak));
+                if let Some(loaded) = loaded {
+                    app::stage_loaded_preset(loaded);
+                    info!("drum: preset '{name}' staged");
+                } else {
+                    log::warn!("drum: preset '{name}' missing or invalid");
+                }
+            }
+            write => pending.push_back(write),
+        }
+    }
+}
+
 fn save_worker() {
+    let mut pending = VecDeque::new();
     // Sweep orphan .tmp files — residue of writes whose rename failed (the
     // old code hit ERR_CONFLICTING_NAME on every overwrite). The real file
     // always has a consistent (if older) blob; RAM holds the newest state.
     if let Ok(dir) = std::fs::read_dir("/spiffs") {
         for e in dir.flatten() {
             if e.file_name().to_string_lossy().ends_with(".tmp") {
+                wait_for_audio_idle(&mut pending);
                 let _ = std::fs::remove_file(e.path());
             }
         }
     }
     loop {
-        // Writes/erases only while the transport is stopped — a flash op
-        // suspends the octal bus and freezes the render mid-block.
-        for job in app::take_save_jobs() {
-            wait_for_transport();
+        service_worker_jobs(&mut pending);
+        if let Some(job) = pending.pop_front() {
             match job {
-                app::SaveJob::Blob(path, blob) => {
-                    if blob_write(path, &blob) {
+                SaveJob::Blob(path, blob) => {
+                    if blob_write(path, &blob, &mut pending) {
                         info!("drum: {path} saved ({})", blob.len());
                     }
                 }
-                app::SaveJob::Sample(part, raw) => {
+                SaveJob::Sample(part, raw) => {
                     let path = format!("/spiffs/p{part}.s16");
-                    if blob_write(&path, &raw) {
+                    if blob_write(&path, &raw, &mut pending) {
                         info!("drum: sample p{} saved ({} frames)", part, raw.len() / 2);
                     }
                 }
-                app::SaveJob::SampleData(part, data) => {
-                    let raw = f32_to_s16(&data);
+                SaveJob::SampleData(part, data) => {
+                    let raw = i16_to_s16(&data);
                     let path = format!("/spiffs/p{part}.s16");
-                    if blob_write(&path, &raw) {
+                    if blob_write(&path, &raw, &mut pending) {
                         info!("drum: sample p{} saved ({} frames)", part, data.len());
                     }
                 }
-                app::SaveJob::ClearSample(part) => {
+                SaveJob::ClearSample(part) => {
+                    wait_for_audio_idle(&mut pending);
                     let _ = std::fs::remove_file(format!("/spiffs/p{part}.s16"));
                 }
-                app::SaveJob::PresetWrite(name, pak) => {
-                    let path = format!("/spiffs/prs_{name}.pak");
-                    if blob_write(&path, &pak) {
+                SaveJob::PresetWrite(name, pak) => {
+                    if blob_write(&preset_path(&name), &pak, &mut pending) {
                         info!("drum: preset '{}' saved ({} B)", name, pak.len());
                     }
                 }
-                app::SaveJob::PresetDelete(name) => {
-                    let _ = std::fs::remove_file(format!("/spiffs/prs_{name}.pak"));
+                SaveJob::PresetDelete(name) => {
+                    wait_for_audio_idle(&mut pending);
+                    let _ = std::fs::remove_file(preset_path(&name));
                 }
+                SaveJob::PresetLoad(_) | SaveJob::DropSample(_) => unreachable!(),
             }
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(30));
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
     }
 }
 
@@ -639,14 +696,19 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
     let mut n_us = 0i64;
     let mut lates = 0u32;
     let mut grid_dirty = false;
+    let mut last_clock_block: u32 = 0;
+    let mut last_ext_bpm: f32 = 0.0;
     let mut step_buf = [rinsynth_model::types::StereoSample::ZERO; FRAMES];
 
     loop {
         control::set_loop_stage(1);
         let was_playing = engine.seq.playing();
+        let mut triggered = false;
         while let Some(ev) = events.pop() {
             match ev.kind {
                 SynthEventKind::NoteOn => {
+                    triggered = true;
+                    app::note_audio_activity();
                     status::notify(status::Event::MidiActivity);
                     engine.note_on(ev.note, (ev.velocity * 127.0) as u8);
                     // Only the *boot demo* yields to live input — a user's
@@ -662,43 +724,77 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
         control::set_loop_stage(2);
         while let Some(b) = rt.pop() {
             match b {
-                0xF8 => engine.seq.midi_clock(),
-                0xFA => engine.seq.transport(Transport::Start),
-                0xFB => engine.seq.transport(Transport::Continue),
-                0xFC => engine.seq.transport(Transport::Stop),
-                _ => {}
-            }
-        }
-        control::set_loop_stage(3);
-        // Install staged uploads BEFORE draining commands: a `save` issued
-        // right after `POST /sample` must see the new sample/engine. The
-        // file itself was already written to SPIFFS by the httpd task.
-        if let Some((part, data)) = app::take_upload() {
-            if let Some(p) = Part::from_index(part as usize) {
-                engine.load_sample(p, &data);
-                engine.set_engine(p, rinsynth_drum::EngineKind::Sample);
-                info!("drum: part {} sample loaded ({} frames)", part, data.len());
-                kit_save(&engine);
-            }
-            grid_dirty = true;
-        }
-        // Named presets staged by /dpreset — one op per block edge.
-        if let Some((op, name)) = app::take_preset_op() {
-            grid_dirty = true;
-            match op {
-                1 => preset_save(&engine, &name),
-                2 => {
-                    if preset_load(&mut engine, &name) {
-                        info!("drum: preset '{}' loaded", name);
-                    }
+                0xF8 => {
+                    engine.seq.midi_clock();
+                    last_clock_block = blocks;
+                }
+                // External transport ends the boot demo like a UI press —
+                // otherwise the demo's expiry would Stop a live sequence.
+                0xFA => {
+                    engine.seq.transport(Transport::Start);
+                    demo_blocks_left = 0;
+                }
+                0xFB => {
+                    engine.seq.transport(Transport::Continue);
+                    demo_blocks_left = 0;
+                }
+                0xFC => {
+                    engine.seq.transport(Transport::Stop);
+                    demo_blocks_left = 0;
                 }
                 _ => {}
             }
+        }
+        // Tracked clock tempo → sequencer display + tempo-synced FX. The
+        // grid mirror republishes only on a real tempo change.
+        if let Some(bpm) = control::take_clock_bpm() {
+            engine.seq.set_bpm(bpm);
+            engine.set_fx_bpm(bpm);
+            if (bpm - last_ext_bpm).abs() > 0.2 {
+                last_ext_bpm = bpm;
+                grid_dirty = true;
+            }
+        }
+        // Clock-loss watchdog: a master clock can vanish without a Stop
+        // byte (clock output muted, cable pulled). ~1.75 s without a
+        // pulse while playing → fall back to the internal clock.
+        if engine.seq.ext_sync()
+            && engine.seq.playing()
+            && blocks.wrapping_sub(last_clock_block) > 600
+        {
+            engine.seq.external_clock_lost();
+            grid_dirty = true;
+        }
+        control::set_loop_stage(3);
+        // Install staged uploads BEFORE draining commands: a `save` issued
+        // right after `POST /sample` must see the new sample/engine.
+        if let Some((part, data)) = app::take_upload() {
+            if let Some(p) = Part::from_index(part as usize) {
+                let frames = data.len();
+                install_sample(&mut engine, p, data);
+                engine.set_engine(p, EngineKind::Sample);
+                info!("drum: part {part} sample loaded ({frames} frames)");
+                kit_save(&engine);
+            } else if data.capacity() != 0 {
+                app::queue_save(SaveJob::DropSample(data));
+            }
+            grid_dirty = true;
+        }
+        if let Some(loaded) = app::take_loaded_preset() {
+            apply_loaded_preset(&mut engine, loaded);
+            restore_part = None;
+            pats_loaded = true;
+            grid_dirty = true;
+        }
+        if let Some((1, name)) = app::take_preset_op() {
+            preset_save(&engine, &name);
         }
         while let Some(cmd) = cmds.pop() {
             grid_dirty = true;
             match cmd {
                 DrumCommand::Trigger { part, vel } => {
+                    triggered = true;
+                    app::note_audio_activity();
                     if let Some(p) = Part::from_index(part as usize) {
                         engine.trigger(p, vel);
                     }
@@ -713,7 +809,10 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                         engine.set_engine(p, kind);
                     }
                 }
-                DrumCommand::Bpm(v) => engine.seq.set_bpm(v),
+                DrumCommand::Bpm(v) => {
+                    engine.seq.set_bpm(v);
+                    engine.set_fx_bpm(v);
+                }
                 DrumCommand::Swing(v) => engine.seq.set_swing(v),
                 DrumCommand::Transport(t) => {
                     engine.seq.transport(t);
@@ -743,6 +842,8 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                 DrumCommand::FxParam { slot, which, value } => {
                     engine.set_fx_param(slot as usize, which, value)
                 }
+                DrumCommand::FxSync { slot, on } => engine.set_fx_sync(slot as usize, on),
+                DrumCommand::FxChain(v) => engine.set_fx_chain(FxChain::from_u8(v)),
                 DrumCommand::Drive(v) => engine.set_drive(v),
             }
         }
@@ -761,9 +862,11 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
             grid_dirty = true;
         }
         if let Some(p) = restore_part {
-            samples_load_one(&mut engine, p as usize);
-            restore_part = (p as usize + 1 < rinsynth_drum::PART_COUNT).then_some(p + 1);
-            grid_dirty = true;
+            if app::sample_retire_room(1) {
+                samples_load_one(&mut engine, p as usize);
+                restore_part = (p as usize + 1 < PART_COUNT).then_some(p + 1);
+                grid_dirty = true;
+            }
         }
 
         if demo_blocks_left > 0 {
@@ -776,6 +879,9 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
 
         control::set_loop_stage(5);
         let mut peak = 0.0f32;
+        if engine.seq.playing() {
+            app::note_audio_activity();
+        }
         let t0 = unsafe { esp_timer_get_time() };
         engine.process_block(&mut step_buf);
         let mut i = 0usize;
@@ -794,7 +900,13 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
             lates += 1;
             status::notify(status::Event::Overload);
         }
-        control::set_active_voices(engine.active_voices());
+        let voices = engine.active_voices();
+        if engine.seq.playing() || voices > 0 || triggered {
+            app::note_audio_activity();
+        } else {
+            app::inc_quiet_blocks();
+        }
+        control::set_active_voices(voices);
         app::publish_transport(
             engine.seq.bpm(),
             engine.seq.playing(),

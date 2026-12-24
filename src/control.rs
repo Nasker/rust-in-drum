@@ -1,7 +1,9 @@
 //! Drum firmware command ring — Core 0 (web/UI) → Core 1 (audio task).
 //! Same SPSC shape as the sibling firmwares' control layer.
 
-use rinsynth_drum::{EngineKind, FxKind, PartParam, Transport, STEPS};
+use rinsynth_drum::{
+    EngineKind, FxKind, PartParam, Transport, MAX_SAMPLES, PART_COUNT, PATTERN_COUNT, STEPS,
+};
 use rinsynth_fw::control::queue::{Consumer, Queue};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -34,6 +36,10 @@ pub enum DrumCommand {
     /// Send-FX slots.
     FxKind { slot: u8, kind: FxKind },
     FxParam { slot: u8, which: u8, value: f32 },
+    /// Per-slot tempo sync (delay time follows the BPM/clock).
+    FxSync { slot: u8, on: bool },
+    /// Send-slot routing: 0=serial 1=parallel 2=1→2 3=2→3.
+    FxChain(u8),
     /// Master drive into the bus soft clip.
     Drive(f32),
 }
@@ -51,19 +57,24 @@ pub fn command_consumer() -> Option<CommandConsumer> {
     CMDS.take_consumer()
 }
 
-/// Pending sample uploads: `POST /sample?part=N` lands raw mono f32 data
+/// Pending sample uploads: `POST /sample?part=N` lands mono i16 data
 /// here; the audio task installs it into the part's slot at a block edge.
 /// One upload at a time — the UI serializes them anyway.
-static UPLOAD: Mutex<Option<(u8, Vec<f32>)>> = Mutex::new(None);
+static UPLOAD: Mutex<Option<(u8, Vec<i16>)>> = Mutex::new(None);
 
-pub fn stage_sample(part: u8, data: Vec<f32>) {
+pub fn stage_sample(part: u8, data: Vec<i16>) {
     if let Ok(mut g) = UPLOAD.lock() {
         *g = Some((part, data));
     }
 }
 
-pub fn take_upload() -> Option<(u8, Vec<f32>)> {
-    UPLOAD.lock().ok().and_then(|mut g| g.take())
+pub fn take_upload() -> Option<(u8, Vec<i16>)> {
+    let mut slot = UPLOAD.lock().ok()?;
+    if slot.is_some() && sample_retire_room(1) {
+        slot.take()
+    } else {
+        None
+    }
 }
 
 /// Persistence jobs for the Core-0 save worker: the audio task only
@@ -75,22 +86,53 @@ pub enum SaveJob {
     Blob(&'static str, Vec<u8>),
     /// Ready s16le payload (from POST /sample) → temp+rename.
     Sample(u8, Vec<u8>),
-    /// f32 slot snapshot (from k=save bank sync) → convert + temp+rename.
-    SampleData(u8, Vec<f32>),
+    /// PCM slot snapshot (from k=save bank sync) → encode LE + temp+rename.
+    SampleData(u8, Vec<i16>),
+    /// Reclaim a replaced PCM buffer off the audio core.
+    DropSample(Vec<i16>),
     /// Remove the slot file for an empty sample bank entry.
     ClearSample(u8),
     /// Named preset pak → `/spiffs/prs_<name>.pak`.
     PresetWrite(String, Vec<u8>),
+    PresetLoad(String),
     /// Delete a named preset file.
     PresetDelete(String),
 }
 
 static SAVE_JOBS: Mutex<Vec<SaveJob>> = Mutex::new(Vec::new());
+const SAMPLE_DROP_CAP: usize = PART_COUNT * 2;
+static SAMPLE_DROPS: Mutex<[Option<Vec<i16>>; SAMPLE_DROP_CAP]> =
+    Mutex::new([const { None }; SAMPLE_DROP_CAP]);
 
 pub fn queue_save(job: SaveJob) {
+    if let SaveJob::DropSample(data) = job {
+        let mut drops = SAMPLE_DROPS.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = drops
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .expect("reserved sample retirement slot");
+        *slot = Some(data);
+        return;
+    }
     if let Ok(mut q) = SAVE_JOBS.lock() {
         q.push(job);
     }
+}
+
+/// The audio task is the only producer and checks space before each swap.
+/// If full, leave the upload/recall staged until Core 0 drains the mailbox.
+pub fn sample_retire_room(count: usize) -> bool {
+    SAMPLE_DROPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|slot| slot.is_none())
+        .count()
+        >= count
+}
+
+pub fn take_sample_drops() -> [Option<Vec<i16>>; SAMPLE_DROP_CAP] {
+    std::mem::take(&mut *SAMPLE_DROPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Drain all pending jobs (worker side). FIFO — last job for a path wins.
@@ -101,12 +143,15 @@ pub fn take_save_jobs() -> Vec<SaveJob> {
         .unwrap_or_default()
 }
 
-/// Named-preset ops staged by `GET /dpreset` for the audio task:
-/// (op, name) — 1=save snapshot, 2=load into the engine. `del` goes
-/// straight to the save worker (`PresetDelete`) since nothing is live.
+/// Save requests go to the audio task for a snapshot; load requests go
+/// directly to the Core-0 worker (including requests from the OLED).
 static PRESET_REQ: Mutex<Option<(u8, String)>> = Mutex::new(None);
 
 pub fn push_preset_op(op: u8, name: String) {
+    if op == 2 {
+        queue_save(SaveJob::PresetLoad(name));
+        return;
+    }
     if let Ok(mut g) = PRESET_REQ.lock() {
         *g = Some((op, name));
     }
@@ -114,6 +159,100 @@ pub fn push_preset_op(op: u8, name: String) {
 
 pub fn take_preset_op() -> Option<(u8, String)> {
     PRESET_REQ.lock().ok().and_then(|mut g| g.take())
+}
+
+pub const PRESET_MAGIC: &[u8; 4] = b"RDPK";
+pub const PATS_BLOB_LEN: usize = PATTERN_COUNT * PART_COUNT * STEPS;
+/// Per-part 43 B + 3 fx kinds + 4 drive + 24 fx params + 3 fx sync flags
+/// + 12 per-part fx destinations + 1 fx chain mode. Older blobs ending
+/// after the fx params still load (trailing sections optional).
+pub const KIT_BLOB_LEN: usize = PART_COUNT * 43 + 3 + 4 + 24 + 3 + PART_COUNT + 1;
+
+pub struct LoadedPreset {
+    pub kit: Vec<u8>,
+    pub pats: Vec<u8>,
+    pub samples: Vec<(u8, Vec<i16>)>,
+}
+
+impl LoadedPreset {
+    pub fn decode(mut pak: &[u8]) -> Option<Self> {
+        fn take<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+            let (data, rest) = input.split_at_checked(len)?;
+            *input = rest;
+            Some(data)
+        }
+        fn read_len(input: &mut &[u8]) -> Option<usize> {
+            Some(u32::from_le_bytes(take(input, 4)?.try_into().ok()?) as usize)
+        }
+
+        if take(&mut pak, 4)? != PRESET_MAGIC || take(&mut pak, 1)? != [1] {
+            return None;
+        }
+        let kit_len = read_len(&mut pak)?;
+        let kit = take(&mut pak, kit_len)?;
+        let pats_len = read_len(&mut pak)?;
+        let pats = take(&mut pak, pats_len)?;
+        if kit.len() < KIT_BLOB_LEN - 24 || pats.len() < PATS_BLOB_LEN {
+            return None;
+        }
+        let mask = u16::from_le_bytes(take(&mut pak, 2)?.try_into().ok()?);
+        if mask >> PART_COUNT != 0 {
+            return None;
+        }
+        let mut samples = Vec::with_capacity(mask.count_ones() as usize);
+        for part in 0..PART_COUNT {
+            if mask & (1 << part) != 0 {
+                let frames = read_len(&mut pak)?;
+                let bytes = take(&mut pak, frames.checked_mul(2)?)?;
+                samples.push((part as u8, s16_to_i16(bytes)));
+            }
+        }
+        Some(Self {
+            kit: kit.to_vec(),
+            pats: pats.to_vec(),
+            samples,
+        })
+    }
+}
+
+pub fn s16_to_i16(bytes: &[u8]) -> Vec<i16> {
+    bytes
+        .chunks_exact(2)
+        .take(MAX_SAMPLES)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+static LOADED_PRESET: Mutex<Option<LoadedPreset>> = Mutex::new(None);
+
+pub fn stage_loaded_preset(preset: LoadedPreset) {
+    if let Ok(mut slot) = LOADED_PRESET.lock() {
+        *slot = Some(preset);
+    }
+}
+
+pub fn take_loaded_preset() -> Option<LoadedPreset> {
+    let mut slot = LOADED_PRESET.lock().ok()?;
+    if slot.is_some() && sample_retire_room(PART_COUNT) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
+static QUIET_BLOCKS: AtomicU32 = AtomicU32::new(0);
+
+pub fn note_audio_activity() {
+    QUIET_BLOCKS.store(0, Ordering::Relaxed);
+}
+
+pub fn inc_quiet_blocks() {
+    let prev = QUIET_BLOCKS.load(Ordering::Relaxed);
+    QUIET_BLOCKS.store(prev.saturating_add(1), Ordering::Relaxed);
+}
+
+pub fn audio_quiet_blocks() -> u32 {
+    QUIET_BLOCKS.load(Ordering::Relaxed)
 }
 
 pub fn preset_names() -> Vec<String> {
@@ -185,5 +324,37 @@ mod tests {
         assert!(state.playing);
         assert_eq!(state.pattern, rinsynth_drum::PATTERN_COUNT - 1);
         assert_eq!(state.step, STEPS - 1);
+    }
+
+    #[test]
+    fn preset_decode_validates_sections_and_preserves_signed_pcm() {
+        let mut pak = PRESET_MAGIC.to_vec();
+        pak.push(1);
+        pak.extend_from_slice(&(KIT_BLOB_LEN as u32).to_le_bytes());
+        pak.resize(pak.len() + KIT_BLOB_LEN, 0);
+        pak.extend_from_slice(&(PATS_BLOB_LEN as u32).to_le_bytes());
+        pak.resize(pak.len() + PATS_BLOB_LEN, 0);
+        pak.extend_from_slice(&0x0801_u16.to_le_bytes());
+        for sample in [i16::MIN, i16::MAX] {
+            pak.extend_from_slice(&1_u32.to_le_bytes());
+            pak.extend_from_slice(&sample.to_le_bytes());
+        }
+        let decoded = LoadedPreset::decode(&pak).unwrap();
+        assert_eq!(decoded.kit.len(), KIT_BLOB_LEN);
+        assert_eq!(decoded.pats.len(), PATS_BLOB_LEN);
+        assert_eq!(decoded.samples, [(0, vec![i16::MIN]), (11, vec![i16::MAX])]);
+        assert!(LoadedPreset::decode(&pak[..pak.len() - 1]).is_none());
+        pak[5..9].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(LoadedPreset::decode(&pak).is_none());
+    }
+
+    #[test]
+    fn audio_activity_resets_quiet_block_count() {
+        note_audio_activity();
+        inc_quiet_blocks();
+        inc_quiet_blocks();
+        assert_eq!(audio_quiet_blocks(), 2);
+        note_audio_activity();
+        assert_eq!(audio_quiet_blocks(), 0);
     }
 }
