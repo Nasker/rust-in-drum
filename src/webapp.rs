@@ -6,7 +6,7 @@
 //! hardware crate before anything reaches `cmd` here.
 
 use rinsynth_drum::{EngineKind, FxKind, PartParam, Transport};
-use rinsynth_esp32_hw::web::{self, query_param, WebApp};
+use rinsynth_esp32_hw::web::{self, query_param, query_param_f32, WebApp};
 use rinsynth_drum_esp32::control::{self, push_cmd, DrumCommand};
 
 const INDEX_HTML: &str = include_str!("index.html");
@@ -114,7 +114,7 @@ fn sample_upload(uri: &str, body: &[u8]) -> (u16, String) {
 ///   fxc&v=0..3                  FX chain: serial | parallel | 1→2 | 2→3
 fn cmd(q: &str) -> bool {
     let k = query_param(q, "k").unwrap_or("");
-    let v = || query_param(q, "v").and_then(|s| s.parse::<f32>().ok());
+    let v = || query_param_f32(q, "v");
     let part = || query_param(q, "p").and_then(|s| s.parse::<u8>().ok());
     let send = |c| push_cmd(c);
     match k {

@@ -463,21 +463,46 @@ fn starter_pattern(e: &mut DrumEngine) {
     e.seq.set_step(Part::Sd as usize, 12, 100);
 }
 
-/// `/grid` mirror: current pattern + transport state + part/FX mirrors so
-/// the page can restore every control on load or part selection.
-fn publish_grid(e: &DrumEngine) {
+/// `/grid` mirror, stage 1 (render core): copy the whole mirror's inputs
+/// into a plain-data snapshot — a flat memcpy, no formatting, no allocs.
+fn grid_snapshot(e: &DrumEngine) -> app::GridSnapshot {
+    app::GridSnapshot {
+        bpm: e.seq.bpm(),
+        swing: e.seq.swing(),
+        drive: e.drive(),
+        play: e.seq.playing() as u8,
+        pat: e.seq.pattern_idx,
+        step: e.seq.step(),
+        mute: e.seq.mute_mask(),
+        steps: e.seq.patterns[e.seq.pattern_idx].steps,
+        fx_names: [e.fx_kind(0).name(), e.fx_kind(1).name(), e.fx_kind(2).name()],
+        eng: std::array::from_fn(|p| {
+            (e.engine(Part::from_index(p).unwrap()) == rinsynth_drum::EngineKind::Sample) as u8
+        }),
+        params: std::array::from_fn(|p| e.part_params(Part::from_index(p).unwrap())),
+        fxp: std::array::from_fn(|s| [e.fx_param(s, 0), e.fx_param(s, 1)]),
+        fxs: std::array::from_fn(|s| e.fx_sync(s) as u8),
+        ext: e.seq.ext_sync() as u8,
+        fxc: e.fx_chain() as u8,
+    }
+}
+
+/// `/grid` mirror, stage 2 (Core-0 worker): serialize the snapshot into
+/// the JSON the page restores every control from. `format!` runs off the
+/// render path — lever drags no longer stall the I2S write.
+fn grid_json(s: &app::GridSnapshot) -> String {
     let mut j = String::with_capacity(1200);
     j.push_str(&format!(
         "{{\"bpm\":{},\"swing\":{},\"drive\":{},\"play\":{},\"pat\":{},\"step\":{},\"mute\":{},\"steps\":[",
-        e.seq.bpm(),
-        e.seq.swing(),
-        (e.drive() - 1.0) / 5.0,
-        e.seq.playing() as u8,
-        e.seq.pattern_idx,
-        e.seq.step(),
-        e.seq.mute_mask(),
+        s.bpm,
+        s.swing,
+        (s.drive - 1.0) / 5.0,
+        s.play,
+        s.pat,
+        s.step,
+        s.mute,
     ));
-    for (p, row) in e.seq.patterns[e.seq.pattern_idx].steps.iter().enumerate() {
+    for (p, row) in s.steps.iter().enumerate() {
         if p > 0 {
             j.push(',');
         }
@@ -493,47 +518,43 @@ fn publish_grid(e: &DrumEngine) {
     // FX slot kinds + per-part sends mirror the knobs the page edits, so a
     // reload restores UI state (and the values are remotely observable).
     j.push_str("],\"fx\":[");
-    for s in 0..3 {
-        if s > 0 {
+    for (i, name) in s.fx_names.iter().enumerate() {
+        if i > 0 {
             j.push(',');
         }
         j.push('"');
-        j.push_str(e.fx_kind(s).name());
+        j.push_str(name);
         j.push('"');
     }
     j.push_str("],\"send\":[");
-    for p in 0..rinsynth_drum::PART_COUNT {
+    for (p, pp) in s.params.iter().enumerate() {
         if p > 0 {
             j.push(',');
         }
-        j.push_str(&format!("{}", e.part_params(Part::from_index(p).unwrap()).send));
+        j.push_str(&format!("{}", pp.send));
     }
     // Engine kind per part (0=model, 1=sample) — restores the UI select.
     j.push_str("],\"eng\":[");
-    for p in 0..rinsynth_drum::PART_COUNT {
+    for (p, kind) in s.eng.iter().enumerate() {
         if p > 0 {
             j.push(',');
         }
-        j.push_str(&format!(
-            "{}",
-            (e.engine(Part::from_index(p).unwrap()) == rinsynth_drum::EngineKind::Sample) as u8
-        ));
+        j.push_str(&format!("{}", kind));
     }
     // FX slot normalized params — restores the slot sliders on reload.
     j.push_str("],\"fxp\":[");
-    for s in 0..3 {
-        if s > 0 {
+    for (i, pair) in s.fxp.iter().enumerate() {
+        if i > 0 {
             j.push(',');
         }
-        j.push_str(&format!("[{},{}]", e.fx_param(s, 0), e.fx_param(s, 1)));
+        j.push_str(&format!("[{},{}]", pair[0], pair[1]));
     }
     // Channel strip per part: [fmode, fcut, fres, dtype, drv, dmix].
     j.push_str("],\"strip\":[");
-    for p in 0..rinsynth_drum::PART_COUNT {
+    for (p, pp) in s.params.iter().enumerate() {
         if p > 0 {
             j.push(',');
         }
-        let pp = e.part_params(Part::from_index(p).unwrap());
         j.push_str(&format!(
             "[{},{},{},{},{},{}]",
             pp.fmode, pp.fcut, pp.fres, pp.dtype, pp.drv, pp.dmix
@@ -542,11 +563,10 @@ fn publish_grid(e: &DrumEngine) {
     // Full part-param mirror: [tune, decay, tone, level, pan, send] — the
     // main levers the UI re-syncs on every part selection.
     j.push_str("],\"pp\":[");
-    for p in 0..rinsynth_drum::PART_COUNT {
+    for (p, pp) in s.params.iter().enumerate() {
         if p > 0 {
             j.push(',');
         }
-        let pp = e.part_params(Part::from_index(p).unwrap());
         j.push_str(&format!(
             "[{},{},{},{},{},{},{}]",
             pp.tune, pp.decay, pp.tone, pp.level, pp.pan, pp.send, pp.fxdst
@@ -554,18 +574,20 @@ fn publish_grid(e: &DrumEngine) {
     }
     // Delay tempo-sync flags + external-clock status.
     j.push_str("],\"fxs\":[");
-    for s in 0..3 {
-        if s > 0 {
+    for (i, on) in s.fxs.iter().enumerate() {
+        if i > 0 {
             j.push(',');
         }
-        j.push(if e.fx_sync(s) { '1' } else { '0' });
+        j.push(if *on != 0 { '1' } else { '0' });
     }
-    j.push_str(&format!(
-        "],\"ext\":{},\"fxc\":{}}}",
-        e.seq.ext_sync() as u8,
-        e.fx_chain() as u8
-    ));
-    app::publish_grid(j);
+    j.push_str(&format!("],\"ext\":{},\"fxc\":{}}}", s.ext, s.fxc));
+    j
+}
+
+/// Queue a mirror refresh: capture on the render core, the Core-0 worker
+/// serializes and publishes. Coalesces — drags collapse to the newest.
+fn publish_grid(e: &DrumEngine) {
+    app::queue_grid_snapshot(grid_snapshot(e));
 }
 
 /// Core-0 worker for PCM reclamation and paced SPIFFS persistence.
@@ -575,6 +597,11 @@ extern "C" fn save_worker_trampoline(_: *mut core::ffi::c_void) {
 }
 
 fn service_worker_jobs(pending: &mut VecDeque<SaveJob>) {
+    // Serialize the newest /grid mirror — mailbox coalesces drags, so at
+    // most one JSON build per tick regardless of command rate.
+    if let Some(snap) = app::take_grid_snapshot() {
+        app::publish_grid(grid_json(&snap));
+    }
     drop(app::take_sample_drops());
     for job in app::take_save_jobs() {
         match job {
@@ -643,7 +670,12 @@ fn save_worker() {
                     wait_for_audio_idle(&mut pending);
                     let _ = std::fs::remove_file(preset_path(&name));
                 }
-                SaveJob::PresetLoad(_) | SaveJob::DropSample(_) => unreachable!(),
+                // service_worker_jobs intercepts these before they reach
+                // `pending`; if one ever slips through, lose the job — not
+                // the worker (a panic takes the whole chip down anyway).
+                SaveJob::PresetLoad(_) | SaveJob::DropSample(_) => {
+                    log::error!("drum: non-write job reached the save queue — dropped")
+                }
             }
         } else {
             std::thread::sleep(std::time::Duration::from_millis(30));
@@ -882,15 +914,29 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
         if engine.seq.playing() {
             app::note_audio_activity();
         }
+        // OTA modal silence: flash sector erases stall XIP on both cores,
+        // so rendering during an upload only produces crackle. Queues keep
+        // draining so control state stays coherent; the DSP just sleeps —
+        // same behavior as the sibling firmwares.
+        let ota_mute = rinsynth_esp32_hw::ota::is_active();
         let t0 = unsafe { esp_timer_get_time() };
-        engine.process_block(&mut step_buf);
+        if ota_mute {
+            step_buf.fill(rinsynth_model::types::StereoSample::ZERO);
+        } else {
+            engine.process_block(&mut step_buf);
+        }
         let mut i = 0usize;
         renderer.generate(&mut || {
             let s = step_buf[i];
             i += 1;
             s
         }, false, &mut peak);
-        let dt = unsafe { esp_timer_get_time() } - t0;
+        // Muted blocks aren't render work — don't poison the timing stats.
+        let dt = if ota_mute {
+            0
+        } else {
+            unsafe { esp_timer_get_time() - t0 }
+        };
         if dt > worst_us {
             worst_us = dt;
         }
@@ -916,6 +962,7 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
 
         control::set_loop_stage(6);
         if tx.write(renderer.bytes(), 1000).is_err() {
+            control::note_tx_err();
             status::notify(status::Event::Overload);
         }
         blocks = blocks.wrapping_add(1);

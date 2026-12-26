@@ -2,7 +2,8 @@
 //! Same SPSC shape as the sibling firmwares' control layer.
 
 use rinsynth_drum::{
-    EngineKind, FxKind, PartParam, Transport, MAX_SAMPLES, PART_COUNT, PATTERN_COUNT, STEPS,
+    EngineKind, FxKind, PartParam, PartParams, Transport, MAX_SAMPLES, PART_COUNT, PATTERN_COUNT,
+    STEPS,
 };
 use rinsynth_fw::control::queue::{Consumer, Queue};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -50,7 +51,9 @@ static CMDS: Queue<DrumCommand, CMD_CAP> = Queue::new(DrumCommand::Bpm(120.0));
 pub type CommandConsumer = Consumer<'static, DrumCommand, CMD_CAP>;
 
 pub fn push_cmd(cmd: DrumCommand) {
-    CMDS.push(cmd);
+    if !CMDS.push(cmd) {
+        rinsynth_fw::control::note_cmd_drop();
+    }
 }
 
 pub fn command_consumer() -> Option<CommandConsumer> {
@@ -107,11 +110,11 @@ static SAMPLE_DROPS: Mutex<[Option<Vec<i16>>; SAMPLE_DROP_CAP]> =
 pub fn queue_save(job: SaveJob) {
     if let SaveJob::DropSample(data) = job {
         let mut drops = SAMPLE_DROPS.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = drops
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .expect("reserved sample retirement slot");
-        *slot = Some(data);
+        // Mailbox full: free the buffer here rather than wedging the queue —
+        // memory pressure beats persistence-bookkeeping purity.
+        if let Some(slot) = drops.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(data);
+        }
         return;
     }
     if let Ok(mut q) = SAVE_JOBS.lock() {
@@ -295,6 +298,42 @@ pub fn transport_state() -> TransportState {
         pattern: cell / STEPS,
         step: cell % STEPS,
     }
+}
+
+/// Plain-data mirror of everything `GET /grid` serves: captured on the
+/// render core (~800 B memcpy), serialized on the Core-0 worker — building
+/// JSON on the audio task stalls the I2S write and crackles on lever drags.
+#[derive(Clone, Copy)]
+pub struct GridSnapshot {
+    pub bpm: f32,
+    pub swing: f32,
+    pub drive: f32,
+    pub play: u8,
+    pub pat: usize,
+    pub step: usize,
+    pub mute: u16,
+    pub steps: [[u8; STEPS]; PART_COUNT],
+    pub fx_names: [&'static str; 3],
+    pub eng: [u8; PART_COUNT],
+    pub params: [PartParams; PART_COUNT],
+    pub fxp: [[f32; 2]; 3],
+    pub fxs: [u8; 3],
+    pub ext: u8,
+    pub fxc: u8,
+}
+
+static GRID_SNAPSHOT: Mutex<Option<GridSnapshot>> = Mutex::new(None);
+
+/// Audio task → worker mailbox: last-writer-wins, coalesces drags to the
+/// newest state so at most one JSON build happens per worker tick.
+pub fn queue_grid_snapshot(snap: GridSnapshot) {
+    if let Ok(mut g) = GRID_SNAPSHOT.lock() {
+        *g = Some(snap);
+    }
+}
+
+pub fn take_grid_snapshot() -> Option<GridSnapshot> {
+    GRID_SNAPSHOT.lock().ok().and_then(|mut g| g.take())
 }
 
 /// Pattern-bank mirror for `GET /grid`: the audio task owns the sequencer,
