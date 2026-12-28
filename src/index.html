@@ -101,6 +101,49 @@
   #fx .grp { margin: 0; }
   #fx .sg { flex-direction: row; justify-content: space-between; min-height: 26px; gap: 6px; }
   @media (max-width: 360px) { #fx { grid-template-columns: minmax(0, 1fr); } }
+
+  /* --- MIDI Map mode (Ableton-style) --- */
+  .mm-btn {
+    padding: 4px 8px; border: 1px solid var(--steel-med); border-radius: 2px;
+    color: var(--gold-light); background: var(--steel-dark); font: 10px monospace; cursor: pointer;
+  }
+  .mm-btn.active, .mm-btn[aria-pressed="true"] {
+    background: var(--toxic-deep); color: var(--toxic-light); border-color: var(--toxic);
+  }
+  #mm-drawer {
+    display: none; width: 100%; max-width: 1140px; padding: 8px 12px; border: 1px solid var(--panel-border);
+    border-radius: 4px; background: var(--panel-bg); color: var(--chrome);
+  }
+  body.midi-map-mode #mm-drawer { display: block; }
+  #mm-drawer summary { color: var(--gold-light); font: bold 12px monospace; cursor: pointer; }
+  #mm-editor { border: 0; min-width: 0; margin-top: 6px; }
+  .mm-tools { display: flex; gap: 5px; flex-wrap: wrap; align-items: center; }
+  .mm-tools input { width: 145px; }
+  #mm-message { min-height: 18px; padding-top: 4px; color: var(--toxic-light); font: 11px monospace; }
+  .mm-scroll { max-height: 200px; overflow: auto; }
+  .mm-table { width: 100%; border-collapse: collapse; font: 10px monospace; text-align: left; white-space: nowrap; }
+  .mm-table th, .mm-table td { padding: 4px; border-bottom: 1px solid var(--panel-border); }
+  .mm-table th { color: var(--gold-light); }
+  .mm-table input[type="number"] { width: 55px; }
+  .mm-dot { display: block; width: 6px; height: 6px; border-radius: 50%; background: var(--steel-med); }
+  .mm-hit .mm-dot { background: var(--toxic); box-shadow: 0 0 5px var(--toxic); }
+  .mm-badge { display: none; }
+  body.midi-map-mode .mm-mappable {
+    position: relative; outline: 1px dashed var(--toxic-dark); outline-offset: 1px; cursor: crosshair;
+  }
+  body.midi-map-mode .mm-mappable.mm-armed {
+    outline: 2px solid var(--toxic-light); animation: mm-pulse 900ms ease-in-out infinite alternate;
+  }
+  @keyframes mm-pulse { to { outline-color: var(--toxic-dark); } }
+  body.midi-map-mode .mm-badge:not([hidden]) {
+    display: block; position: absolute; top: -5px; right: 3px; z-index: 1;
+    padding: 0 3px; border-radius: 2px; color: var(--toxic-light);
+    background: var(--toxic-deep); font: 9px monospace; pointer-events: none;
+  }
+  .mm-flash { outline: 2px solid var(--teal) !important; }
+  @media (prefers-reduced-motion: reduce) {
+    body.midi-map-mode .mm-mappable.mm-armed { animation: none; }
+  }
 </style>
 </head>
 <body>
@@ -117,8 +160,33 @@
     <button data-tab="presets">PRESETS</button>
     <button data-tab="settings">SETTINGS</button>
   </div>
+  <button id="b-midi" class="mm-btn" type="button" aria-pressed="false" style="margin-left:8px">MIDI</button>
   <div id="status">ONLINE</div>
 </div>
+
+<details id="mm-drawer" open>
+  <summary>MIDI MAP</summary>
+  <div id="mm-message" role="status" aria-live="polite"></div>
+  <fieldset id="mm-editor">
+    <div class="mm-tools">
+      <select id="mm-sel" class="winput" aria-label="Saved MIDI layout"></select>
+      <input id="mm-name" class="winput" maxlength="20" placeholder="layout name" aria-label="MIDI layout name">
+      <button id="mm-save" class="mm-btn" type="button">Save</button>
+      <button id="mm-load" class="mm-btn" type="button">Load</button>
+      <button id="mm-del" class="mm-btn" type="button">Del</button>
+      <button id="mm-clear" class="mm-btn" type="button">Clear</button>
+      <button id="mm-export" class="mm-btn" type="button">Export</button>
+      <button id="mm-import" class="mm-btn" type="button">Import</button>
+      <input id="mm-file" type="file" accept=".json,application/json" hidden>
+    </div>
+    <div class="mm-scroll">
+      <table class="mm-table">
+        <thead><tr><th aria-label="Activity"></th><th>Source</th><th>Channel</th><th>Target</th><th>Min %</th><th>Max %</th><th>Invert</th><th>Curve</th><th aria-label="Delete"></th></tr></thead>
+        <tbody id="mm-rows"></tbody>
+      </table>
+    </div>
+  </fieldset>
+</details>
 
 <!-- ======================= TAB 1: DRUM ======================= -->
 <div class="page active" id="tab-drum">
@@ -281,6 +349,7 @@ let ws = null, lastCmdAt = 0, curPart = 0, grid = null, playing = false;
 
 function connectWs() {
   ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onmessage = e => { if (typeof e.data === 'string') handleMidiMessage(e.data); };
   ws.onclose = () => setTimeout(connectWs, 2000);
 }
 connectWs();
@@ -563,6 +632,7 @@ function fetchGrid() {
       grid = g;
     } else {
       grid.play = g.play; grid.step = g.step; grid.mute = g.mute;
+      grid.steps = g.steps;
       grid.bpm = g.bpm; grid.ext = g.ext;
     }
     if (grid.mute !== undefined && requestedAt - lastMuteAt >= 200) setMuteMask(grid.mute);
@@ -570,7 +640,7 @@ function fetchGrid() {
       document.getElementById('bpm').value = Math.round(grid.bpm);
       document.getElementById('bpmv').textContent = Math.round(grid.bpm) + ' EXT';
     }
-    if (Date.now() - lastCmdAt > 1500) {
+    if (Date.now() - Math.max(lastCmdAt, lastMidiAt) > 1500) {
       document.getElementById('bpm').value = Math.round(grid.bpm);
       document.getElementById('bpmv').textContent = Math.round(grid.bpm) + (grid.ext ? ' EXT' : '');
       document.getElementById('swing').value = Math.round(grid.swing * 100);
@@ -613,6 +683,397 @@ function fetchGrid() {
 }
 setInterval(fetchGrid, 800);
 fetchGrid();
+
+/* ============================ MIDI MAP ============================
+ * Ableton-style mapping: toggle MIDI mode, click a highlighted control,
+ * move a hardware knob. Layouts persist on-device via /midimap.
+ * Target IDs match src/midi_targets.rs: part*16 + field (parts 0-11),
+ * globals 192-197, FX slots 200 + slot*4 + which.
+ * Live feedback arrives over the WS as `ml:`/`mv:` frames and is applied
+ * WITHOUT echoing `k=` back — the optimistic `grid` mirror is updated so
+ * the next part switch or poll sees the true value. */
+let lastMidiAt = 0;
+const mmRowOf = el => (el && el.closest('.sg')) || el;
+const MIDI_TARGETS = new Map();
+// Decorations: part-scoped controls carry `field` (tid = curPart*16+field);
+// static controls carry `tid` directly.
+const mmDecos = [];
+const PP_F = { tune: 0, decay: 1, tone: 2, level: 3, pan: 4, send: 5 };
+for (let p = 0; p < PARTS.length; p++) {
+  const P = PARTS[p], base = p * 16;
+  for (const [key, label] of PPARAMS) {
+    const field = PP_F[key];
+    MIDI_TARGETS.set(base + field, {
+      name: `${P} ${label}`,
+      f: n => {
+        if (grid && grid.pp && grid.pp[p]) grid.pp[p][PP_JSON_IDX[key]] = n;
+        if (key === 'send' && grid && grid.send) grid.send[p] = n;
+        if (curPart === p) {
+          const el = document.getElementById('pp-' + key);
+          if (el) { const v = Math.round(n * 100); el.value = v; el.nextElementSibling.textContent = v; }
+        }
+      },
+    });
+    mmDecos.push({ field, root: () => mmRowOf(document.getElementById('pp-' + key)) });
+  }
+  // send→FX destination select sits above the send lever (field 6).
+  MIDI_TARGETS.set(base + 6, {
+    name: `${P} Send Dst`,
+    f: n => {
+      const v = Math.min(2, Math.round(n * 2));
+      if (grid && grid.pp && grid.pp[p]) grid.pp[p][PP_JSON_IDX.fxdst] = v;
+      if (curPart === p) document.getElementById('fxdst').value = v;
+    },
+  });
+  mmDecos.push({ field: 6, root: () => mmRowOf(document.getElementById('fxdst')) });
+  // Channel strip: fmode,fcut,fres,dtype,drv,dmix → fields 7-12.
+  for (const c of STRIP) {
+    const field = { fmode: 7, fcut: 8, fres: 9, dtype: 10, drv: 11, dmix: 12 }[c.k];
+    MIDI_TARGETS.set(base + field, {
+      name: `${P} ${c.label}`,
+      f: n => {
+        const v = c.opts ? Math.round(n * (c.opts.length - 1)) : n;
+        if (grid && grid.strip && grid.strip[p]) grid.strip[p][STRIP_JSON_IDX[c.k]] = v;
+        const el = stripEls[c.k];
+        if (el && curPart === p) {
+          if (c.opts) el.value = Math.round(n * (c.opts.length - 1));
+          else { const w = Math.round(n * 100); el.value = w; el.nextElementSibling.textContent = w; }
+        }
+      },
+    });
+    mmDecos.push({ field, root: () => mmRowOf(stripEls[c.k]) });
+  }
+  // Mute + trigger are per-part always-visible rows in the grid.
+  MIDI_TARGETS.set(base + 13, {
+    name: `${P} Mute`, isToggle: true,
+    f: n => { setMuteMask(n >= 0.5 ? muteMask | (1 << p) : muteMask & ~(1 << p)); },
+  });
+  mmDecos.push({ tid: base + 13, root: () => partRows[p].mute });
+  MIDI_TARGETS.set(base + 15, {
+    name: `${P} Trigger`,
+    f: () => {
+      const el = partRows[p].name;
+      el.classList.add('mm-flash');
+      clearTimeout(el._mmT);
+      el._mmT = setTimeout(() => el.classList.remove('mm-flash'), 140);
+    },
+  });
+  mmDecos.push({ tid: base + 15, root: () => partRows[p].name.querySelector('.pad') });
+  // Engine select is curPart-scoped.
+  MIDI_TARGETS.set(base + 14, {
+    name: `${P} Engine`,
+    f: n => {
+      const v = n >= 0.5 ? 1 : 0;
+      if (grid && grid.eng) grid.eng[p] = v;
+      if (curPart === p) document.getElementById('eng').value = v;
+    },
+  });
+  mmDecos.push({ field: 14, root: () => mmRowOf(document.getElementById('eng')) });
+}
+MIDI_TARGETS.set(192, {
+  name: 'BPM',
+  f: n => {
+    const v = Math.round(30 + n * 270);
+    document.getElementById('bpm').value = v;
+    document.getElementById('bpmv').textContent = v + (grid && grid.ext ? ' EXT' : '');
+    if (grid) grid.bpm = v;
+  },
+});
+mmDecos.push({ tid: 192, root: () => mmRowOf(document.getElementById('bpm')) });
+MIDI_TARGETS.set(193, {
+  name: 'Swing',
+  f: n => {
+    const v = Math.round(n * 75);
+    document.getElementById('swing').value = v;
+    document.getElementById('swingv').textContent = v + '%';
+    if (grid) grid.swing = n * 0.75;
+  },
+});
+mmDecos.push({ tid: 193, root: () => mmRowOf(document.getElementById('swing')) });
+MIDI_TARGETS.set(194, {
+  name: 'Drive',
+  f: n => {
+    const v = Math.round(n * 100);
+    document.getElementById('drive').value = v;
+    document.getElementById('drivev').textContent = v;
+    if (grid) grid.drive = n;
+  },
+});
+mmDecos.push({ tid: 194, root: () => mmRowOf(document.getElementById('drive')) });
+MIDI_TARGETS.set(195, {
+  name: 'Transport', isToggle: true,
+  f: n => {
+    playing = n >= 0.5;
+    playBtn.className = 'play' + (playing ? ' on' : '');
+    playBtn.textContent = playing ? 'STOP' : 'PLAY';
+    if (grid) grid.play = playing ? 1 : 0;
+  },
+});
+mmDecos.push({ tid: 195, root: () => document.getElementById('play') });
+MIDI_TARGETS.set(196, {
+  name: 'Pattern',
+  f: n => {
+    const i = Math.min(7, Math.round(n * 7));
+    curPat = i;
+    [...pats.children].forEach((c, j) => c.classList.toggle('lit', j === i));
+    if (grid) grid.pat = i;
+  },
+});
+mmDecos.push({ tid: 196, root: () => document.getElementById('pats') });
+MIDI_TARGETS.set(197, {
+  name: 'FX Chain',
+  f: n => {
+    const v = Math.min(3, Math.round(n * 3));
+    document.getElementById('fxchain').value = v;
+    if (grid) grid.fxc = v;
+  },
+});
+mmDecos.push({ tid: 197, root: () => document.getElementById('fxchain') });
+for (let s = 0; s < 3; s++) {
+  const card = fxCards[s];
+  MIDI_TARGETS.set(200 + s * 4, {
+    name: `FX${s + 1} Kind`,
+    f: n => {
+      const idx = Math.min(7, Math.round(n * 7));
+      setFxKind(card, FXKINDS[idx]);
+      if (grid && grid.fx) grid.fx[s] = FXKINDS[idx];
+    },
+  });
+  mmDecos.push({ tid: 200 + s * 4, root: () => card.select });
+  for (let i = 0; i < 2; i++) {
+    MIDI_TARGETS.set(200 + s * 4 + 1 + i, {
+      name: `FX${s + 1} P${i + 1}`,
+      f: n => {
+        const v = Math.round(n * 100);
+        card.params[i].input.value = v;
+        card.params[i].value.textContent = v;
+        if (grid && grid.fxp && grid.fxp[s]) grid.fxp[s][i] = n;
+      },
+    });
+    mmDecos.push({ tid: 200 + s * 4 + 1 + i, root: () => card.params[i].input.closest('.sg') });
+  }
+  MIDI_TARGETS.set(200 + s * 4 + 3, {
+    name: `FX${s + 1} Sync`, isToggle: true,
+    f: n => {
+      const on = n >= 0.5;
+      card.syncBtn.classList.toggle('lit', on);
+      if (grid && grid.fxs) grid.fxs[s] = on ? 1 : 0;
+      if (on && card.select.value === 'delay') card.params[0].label.textContent = 'DIV';
+      else if (card.select.value === 'delay') card.params[0].label.textContent = 'TIME';
+    },
+  });
+  mmDecos.push({ tid: 200 + s * 4 + 3, root: () => card.syncBtn });
+}
+const mmEls = {
+  btn: document.getElementById('b-midi'), drawer: document.getElementById('mm-drawer'),
+  msg: document.getElementById('mm-message'), sel: document.getElementById('mm-sel'),
+  name: document.getElementById('mm-name'), rows: document.getElementById('mm-rows'),
+  file: document.getElementById('mm-file'),
+};
+let mmMode = false, mmArmed = -1, mmMappings = [], mmLearnT = null, mmRowEl = new Map();
+const mmKindNames = ['CC', 'Note', 'PitchBend'];
+const mmSrcLabel = m => `${mmKindNames[m.k] || '?'} ${m.n}` + (m.c === 0 ? ' (Omni)' : m.c ? ` Ch${m.c}` : '');
+const mmTarget = t => MIDI_TARGETS.get(t) || { name: 'Target ' + t };
+function mmSetMsg(t) { mmEls.msg.textContent = t; }
+async function mmFetch(url, opt) {
+  const r = await fetch(url, opt);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
+}
+// Resolve a decorated element's effective target id: part-scoped elements
+// carry data-mm-f (field) and follow curPart; static ones carry data-mm-t.
+function mmTidOf(el) {
+  return el.dataset.mmF !== undefined ? curPart * 16 + (+el.dataset.mmF) : +el.dataset.mmT;
+}
+function mmDecorate() {
+  for (const d of mmDecos) {
+    const r = d.root();
+    if (!r || !r.isConnected) continue;
+    r.classList.add('mm-mappable');
+    if (d.field !== undefined) r.dataset.mmF = d.field;
+    else r.dataset.mmT = d.tid;
+    if (!r.querySelector('.mm-badge')) {
+      const b = document.createElement('i');
+      b.className = 'mm-badge'; b.hidden = true; b.textContent = 'MIDI';
+      r.appendChild(b);
+    }
+  }
+}
+function mmRefreshBadges() {
+  const counts = {};
+  for (const m of mmMappings) counts[m.t] = (counts[m.t] || 0) + 1;
+  document.querySelectorAll('.mm-mappable').forEach(r => {
+    const b = r.querySelector('.mm-badge');
+    if (!b) return;
+    const n = counts[mmTidOf(r)] | 0;
+    b.hidden = !(mmMode && n > 0);
+    b.textContent = n > 1 ? `MIDI ×${n}` : 'MIDI';
+  });
+}
+function mmRenderRows() {
+  mmRowEl.clear();
+  mmEls.rows.textContent = '';
+  mmMappings.forEach((m, i) => {
+    const tr = document.createElement('tr');
+    const td = (c) => { const d = document.createElement('td'); if (c) d.appendChild(c); return d; };
+    const dot = document.createElement('i'); dot.className = 'mm-dot';
+    const src = document.createElement('span'); src.textContent = mmSrcLabel(m);
+    const ch = document.createElement('select');
+    ch.innerHTML = '<option value="0">Omni</option>' + Array.from({ length: 16 }, (_, k) => `<option value="${k + 1}">Ch ${k + 1}</option>`).join('');
+    ch.value = m.c | 0;
+    ch.onchange = () => { m.c = +ch.value; mmPush(); };
+    const tgt = document.createElement('span'); tgt.textContent = mmTarget(m.t).name;
+    const lo = document.createElement('input');
+    lo.type = 'number'; lo.min = 0; lo.max = 100; lo.value = Math.round(m.lo * 100);
+    lo.onchange = () => { m.lo = Math.max(0, Math.min(1, lo.value / 100)); lo.value = Math.round(m.lo * 100); mmPush(); };
+    const hi = document.createElement('input');
+    hi.type = 'number'; hi.min = 0; hi.max = 100; hi.value = Math.round(m.hi * 100);
+    hi.onchange = () => { m.hi = Math.max(0, Math.min(1, hi.value / 100)); hi.value = Math.round(m.hi * 100); mmPush(); };
+    const inv = document.createElement('input');
+    inv.type = 'checkbox'; inv.checked = !!m.inv;
+    inv.onchange = () => { m.inv = inv.checked ? 1 : 0; mmPush(); };
+    const cv = document.createElement('select');
+    cv.innerHTML = '<option value="0">Linear</option><option value="1">Exp</option><option value="2">Log</option><option value="3">Toggle</option><option value="4">Momentary</option>';
+    cv.value = m.cv | 0;
+    cv.onchange = () => { m.cv = +cv.value; mmPush(); };
+    const del = document.createElement('button');
+    del.className = 'mm-btn'; del.textContent = '×';
+    del.onclick = () => { mmMappings.splice(i, 1); mmPush(); };
+    tr.append(td(dot), td(src), td(ch), td(tgt), td(lo), td(hi), td(inv), td(cv), td(del));
+    mmEls.rows.appendChild(tr);
+    mmRowEl.set(i, tr);
+  });
+  mmRefreshBadges();
+}
+function mmHitRow(i) {
+  const tr = mmRowEl.get(i);
+  if (!tr) return;
+  tr.classList.add('mm-hit');
+  clearTimeout(tr._mmT);
+  tr._mmT = setTimeout(() => tr.classList.remove('mm-hit'), 300);
+}
+function mmApplyState(s) {
+  if (!s) return;
+  mmMappings = Array.isArray(s.m) ? s.m : [];
+  mmEls.sel.innerHTML = (s.layouts || []).map(n => `<option>${n}</option>`).join('') + '<option value="">— unsaved —</option>';
+  mmEls.sel.value = s.active || '';
+  mmRenderRows();
+}
+async function mmPush() {
+  try { await mmFetch('/midimap', { method: 'POST', body: JSON.stringify({ m: mmMappings }) }); }
+  catch (e) { mmSetMsg('Map save failed: ' + e.message); }
+  mmRefreshBadges();
+}
+async function mmOp(q) {
+  const s = await mmFetch('/midimap?op=' + q).catch(e => (mmSetMsg(e.message), null));
+  if (s) mmApplyState(s);
+}
+function mmRootFor(tid) {
+  // Part-scoped learn targets decorate the visible (curPart) control —
+  // armed ids are already resolved to a concrete tid at click time.
+  for (const d of mmDecos) {
+    const r = d.root();
+    if (!r || !r.isConnected) continue;
+    if ((d.field !== undefined && curPart * 16 + d.field === tid) || d.tid === tid) return r;
+  }
+  return null;
+}
+async function mmLearn(target) {
+  try { await mmFetch('/midimap?op=learn&on=' + (target >= 0 ? 1 : 0)); } catch (_) {}
+  mmArmed = target;
+  document.querySelectorAll('.mm-armed').forEach(e => e.classList.remove('mm-armed'));
+  clearTimeout(mmLearnT);
+  if (target >= 0) {
+    const r = mmRootFor(target);
+    if (r) r.classList.add('mm-armed');
+    mmSetMsg(`Move a MIDI control for ${mmTarget(target).name}…`);
+    mmLearnT = setTimeout(() => { if (mmArmed === target) mmLearn(-1); }, 30000);
+  } else mmSetMsg('');
+}
+function mmToggle(force) {
+  mmMode = force === undefined ? !mmMode : force;
+  document.body.classList.toggle('midi-map-mode', mmMode);
+  mmEls.btn.setAttribute('aria-pressed', mmMode ? 'true' : 'false');
+  mmEls.drawer.open = mmMode;
+  if (mmMode) { mmFetch('/midimap').then(mmApplyState).catch(e => mmSetMsg(e.message)); }
+  else mmLearn(-1);
+}
+function handleMidiMessage(txt) {
+  if (txt.startsWith('ml:')) { // learn capture: ml:{"k":..,"c":..,"n":..,"v":..}
+    let kv;
+    try { kv = JSON.parse(txt.slice(3)); } catch (_) { return true; }
+    if (mmArmed >= 0) {
+      const ex = mmMappings.findIndex(m => m.t === mmArmed && m.k === kv.k && m.c === kv.c && m.n === kv.n);
+      if (ex >= 0) mmMappings.splice(ex, 1);
+      const t = mmTarget(mmArmed);
+      mmMappings.push({ k: kv.k, c: kv.c, n: kv.n, t: mmArmed, lo: 0, hi: 1, inv: 0, cv: (t.isToggle || kv.k === 1) ? 3 : 0 });
+      const tname = t.name;
+      mmLearn(-1);
+      mmPush();
+      mmRenderRows();
+      mmSetMsg(`Mapped ${mmSrcLabel(kv)} → ${tname}`);
+    }
+    return true;
+  }
+  if (txt.startsWith('mv:')) { // coalesced feedback: mv:t=norm;t=norm
+    lastMidiAt = Date.now();
+    txt.slice(3).split(';').forEach(p => {
+      const [t, v] = p.split('=');
+      const i = mmMappings.findIndex(m => m.t === +t);
+      if (i >= 0) mmHitRow(i);
+      const d = MIDI_TARGETS.get(+t);
+      if (d && d.f && Number.isFinite(+v)) { try { d.f(Math.max(0, Math.min(1, +v))); } catch (_) {} }
+    });
+    return true;
+  }
+  return false;
+}
+mmEls.btn.onclick = () => mmToggle();
+document.body.addEventListener('click', e => {
+  if (!mmMode) return;
+  const r = e.target.closest('.mm-mappable');
+  if (r) { e.preventDefault(); e.stopPropagation(); mmLearn(mmTidOf(r)); }
+}, true);
+mmEls.sel.onchange = () => { mmEls.name.value = mmEls.sel.value; };
+document.getElementById('mm-save').onclick = () => {
+  const n = encodeURIComponent(mmEls.name.value.trim());
+  if (n) mmOp(`save&n=${n}`);
+};
+document.getElementById('mm-load').onclick = () => {
+  const n = encodeURIComponent(mmEls.sel.value || mmEls.name.value.trim());
+  if (n) mmOp(`load&n=${n}`);
+};
+document.getElementById('mm-del').onclick = () => {
+  const n = encodeURIComponent(mmEls.sel.value);
+  if (n) mmOp(`del&n=${n}`);
+};
+document.getElementById('mm-clear').onclick = () => mmOp('clear');
+document.getElementById('mm-export').onclick = () => {
+  const blob = new Blob([JSON.stringify({ m: mmMappings }, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = (mmEls.name.value.trim() || 'midimap') + '.json';
+  a.click();
+  URL.revokeObjectURL(a.href);
+};
+document.getElementById('mm-import').onclick = () => mmEls.file.click();
+mmEls.file.onchange = async () => {
+  const f = mmEls.file.files[0];
+  mmEls.file.value = '';
+  if (!f) return;
+  try {
+    const j = JSON.parse(await f.text());
+    if (!Array.isArray(j.m)) throw new Error('bad file');
+    mmMappings = j.m;
+    mmPush();
+    mmRenderRows();
+  } catch (e) { mmSetMsg('Import failed: ' + e.message); }
+};
+// Re-evaluating badges on part switch keeps part-scoped chips honest
+// (a BD mapping must not badge while SD is showing).
+const origSelectPart = selectPart;
+selectPart = function (p) { origSelectPart(p); mmRefreshBadges(); };
+mmDecorate();
 </script>
 </body>
 </html>

@@ -18,6 +18,8 @@ use rinsynth_drum_esp32::control::{
 };
 use rinsynth_fw::audio::{render::BlockRenderer, BLOCKS_PER_SEC, BLOCK_US, FRAMES, SAMPLE_RATE};
 use rinsynth_fw::control;
+use rinsynth_fw::midi_map;
+use rinsynth_drum_esp32::midi_targets;
 use rinsynth_model::event::SynthEventKind;
 
 struct AudioTaskArgs {
@@ -487,6 +489,71 @@ fn grid_snapshot(e: &DrumEngine) -> app::GridSnapshot {
     }
 }
 
+/// Apply a `DrumCommand` to the engine. Shared by the command-ring drain
+/// and the MIDI-map evaluation path so mapped edits behave identically to
+/// web `k=` commands (same clamping, same side effects).
+fn apply_cmd(
+    e: &mut DrumEngine,
+    cmd: DrumCommand,
+    triggered: &mut bool,
+    demo_blocks_left: &mut u32,
+    restore_part: &mut Option<u8>,
+) {
+    match cmd {
+        DrumCommand::Trigger { part, vel } => {
+            *triggered = true;
+            app::note_audio_activity();
+            if let Some(p) = Part::from_index(part as usize) {
+                e.trigger(p, vel);
+            }
+        }
+        DrumCommand::PartParam { part, param, value } => {
+            if let Some(p) = Part::from_index(part as usize) {
+                e.set_part_param(p, param, value);
+            }
+        }
+        DrumCommand::Engine { part, kind } => {
+            if let Some(p) = Part::from_index(part as usize) {
+                e.set_engine(p, kind);
+            }
+        }
+        DrumCommand::Bpm(v) => {
+            e.seq.set_bpm(v);
+            e.set_fx_bpm(v);
+        }
+        DrumCommand::Swing(v) => e.seq.set_swing(v),
+        DrumCommand::Transport(t) => {
+            e.seq.transport(t);
+            *demo_blocks_left = 0;
+        }
+        DrumCommand::Step { part, step, vel } => {
+            e.seq.set_step(part as usize, step as usize, vel)
+        }
+        DrumCommand::Mute { part, muted } => e.seq.set_muted(part as usize, muted),
+        DrumCommand::PatternSelect(i) => {
+            e.seq.pattern_idx = (i as usize) % rinsynth_drum::PATTERN_COUNT;
+        }
+        DrumCommand::PatternClear => e.seq.clear_pattern(),
+        DrumCommand::PatternsSave => {
+            patterns_save(e);
+            kit_save(e);
+            samples_save(e);
+        }
+        DrumCommand::PatternsLoad => {
+            patterns_load(e);
+            kit_load(e);
+            *restore_part = Some(0);
+        }
+        DrumCommand::FxKind { slot, kind } => e.set_fx_kind(slot as usize, kind),
+        DrumCommand::FxParam { slot, which, value } => {
+            e.set_fx_param(slot as usize, which, value)
+        }
+        DrumCommand::FxSync { slot, on } => e.set_fx_sync(slot as usize, on),
+        DrumCommand::FxChain(v) => e.set_fx_chain(FxChain::from_u8(v)),
+        DrumCommand::Drive(v) => e.set_drive(v),
+    }
+}
+
 /// `/grid` mirror, stage 2 (Core-0 worker): serialize the snapshot into
 /// the JSON the page restores every control from. `format!` runs off the
 /// render path — lever drags no longer stall the I2S write.
@@ -731,18 +798,38 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
     let mut last_clock_block: u32 = 0;
     let mut last_ext_bpm: f32 = 0.0;
     let mut step_buf = [rinsynth_model::types::StereoSample::ZERO; FRAMES];
+    let mut midi_map = midi_map::MidiMapTable::new();
 
     loop {
         control::set_loop_stage(1);
+        if let Some(table) = midi_map::take_active_table() {
+            midi_map = table;
+        }
         let was_playing = engine.seq.playing();
         let mut triggered = false;
-        while let Some(ev) = events.pop() {
-            match ev.kind {
-                SynthEventKind::NoteOn => {
+        let mut mapped_dirty = false;
+        while let Some(routed) = events.pop_routed() {
+            if matches!(routed.event.kind, SynthEventKind::NoteOn) {
+                status::notify(status::Event::MidiActivity);
+            }
+            let handled = midi_map.evaluate(routed.channel, &routed.event, |tid, norm| {
+                if let Some(cmd) = midi_targets::apply_target(tid, norm) {
+                    apply_cmd(
+                        &mut engine,
+                        cmd,
+                        &mut triggered,
+                        &mut demo_blocks_left,
+                        &mut restore_part,
+                    );
+                    midi_map::push_feedback(tid, norm);
+                    mapped_dirty = true;
+                }
+            });
+            if !handled {
+                if let SynthEventKind::NoteOn = routed.event.kind {
                     triggered = true;
                     app::note_audio_activity();
-                    status::notify(status::Event::MidiActivity);
-                    engine.note_on(ev.note, (ev.velocity * 127.0) as u8);
+                    engine.note_on(routed.event.note, (routed.event.velocity * 127.0) as u8);
                     // Only the *boot demo* yields to live input — a user's
                     // own playing pattern keeps running under pad hits.
                     if demo_blocks_left > 0 {
@@ -750,8 +837,10 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
                         engine.seq.transport(Transport::Stop);
                     }
                 }
-                _ => {}
             }
+        }
+        if mapped_dirty {
+            grid_dirty = true;
         }
         control::set_loop_stage(2);
         while let Some(b) = rt.pop() {
@@ -823,61 +912,13 @@ fn run(mut tx: I2sDriver<'static, I2sTx>) {
         }
         while let Some(cmd) = cmds.pop() {
             grid_dirty = true;
-            match cmd {
-                DrumCommand::Trigger { part, vel } => {
-                    triggered = true;
-                    app::note_audio_activity();
-                    if let Some(p) = Part::from_index(part as usize) {
-                        engine.trigger(p, vel);
-                    }
-                }
-                DrumCommand::PartParam { part, param, value } => {
-                    if let Some(p) = Part::from_index(part as usize) {
-                        engine.set_part_param(p, param, value);
-                    }
-                }
-                DrumCommand::Engine { part, kind } => {
-                    if let Some(p) = Part::from_index(part as usize) {
-                        engine.set_engine(p, kind);
-                    }
-                }
-                DrumCommand::Bpm(v) => {
-                    engine.seq.set_bpm(v);
-                    engine.set_fx_bpm(v);
-                }
-                DrumCommand::Swing(v) => engine.seq.set_swing(v),
-                DrumCommand::Transport(t) => {
-                    engine.seq.transport(t);
-                    demo_blocks_left = 0;
-                }
-                DrumCommand::Step { part, step, vel } => {
-                    engine.seq.set_step(part as usize, step as usize, vel)
-                }
-                DrumCommand::Mute { part, muted } => engine.seq.set_muted(part as usize, muted),
-                DrumCommand::PatternSelect(i) => {
-                    engine.seq.pattern_idx = (i as usize) % rinsynth_drum::PATTERN_COUNT;
-                }
-                DrumCommand::PatternClear => engine.seq.clear_pattern(),
-                DrumCommand::PatternsSave => {
-                    patterns_save(&engine);
-                    kit_save(&engine);
-                    samples_save(&engine);
-                }
-                DrumCommand::PatternsLoad => {
-                    patterns_load(&mut engine);
-                    kit_load(&mut engine);
-                    restore_part = Some(0);
-                }
-                DrumCommand::FxKind { slot, kind } => {
-                    engine.set_fx_kind(slot as usize, kind)
-                }
-                DrumCommand::FxParam { slot, which, value } => {
-                    engine.set_fx_param(slot as usize, which, value)
-                }
-                DrumCommand::FxSync { slot, on } => engine.set_fx_sync(slot as usize, on),
-                DrumCommand::FxChain(v) => engine.set_fx_chain(FxChain::from_u8(v)),
-                DrumCommand::Drive(v) => engine.set_drive(v),
-            }
+            apply_cmd(
+                &mut engine,
+                cmd,
+                &mut triggered,
+                &mut demo_blocks_left,
+                &mut restore_part,
+            );
         }
         control::set_loop_stage(4);
         if !pats_loaded && control::web_ready() {
